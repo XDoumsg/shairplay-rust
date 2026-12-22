@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex};
 use tokio::io::AsyncReadExt;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
 use crate::codec::aac::{AacDecoder, AudioSsrc};
@@ -64,13 +64,29 @@ struct PlayoutState {
     format_changed: bool,
 }
 
-/// TCP listener for buffered audio. Binds a port and spawns the processing pipeline.
-pub(crate) struct BufferedAudioProcessor {
-    /// TCP listener waiting for the iPhone to connect.
-    pub(crate) listener: TcpListener,
+/// Also wake the delivery thread if its socket task is cancelled before the
+/// first accept or while waiting for input. A normal stop may already have run.
+struct StopDelivery(Arc<(Mutex<PlayoutState>, Condvar)>);
+
+impl Drop for StopDelivery {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        if let Ok(mut state) = lock.lock() {
+            state.stopped = true;
+            state.buffer.clear();
+            cvar.notify_all();
+        }
+    }
 }
 
-impl BufferedAudioProcessor {
+/// TCP listener for buffered audio. Binds a port and spawns the processing pipeline.
+pub(crate) struct BufferedAudioProcessor<'a> {
+    /// TCP listener waiting for the iPhone to connect.
+    pub(crate) listener: super::rtp::peer::PeerListener,
+    pub(crate) task: &'a mut super::rtp::peer::SocketTask,
+}
+
+impl BufferedAudioProcessor<'_> {
     /// Start the processing pipeline. Returns a command sender for playback control.
     pub(crate) fn start(
         self,
@@ -106,7 +122,7 @@ impl BufferedAudioProcessor {
         // Command handler
         let state3 = state.clone();
         let mut cmd_rx = cmd_rx;
-        tokio::spawn(async move {
+        let commands = async move {
             while let Some(cmd) = cmd_rx.recv().await {
                 let (lock, cvar) = &*state3;
                 let mut s = lock.lock().unwrap();
@@ -170,13 +186,13 @@ impl BufferedAudioProcessor {
                     }
                 }
             }
-        });
+        };
 
         // Receiver task
         let state4 = state.clone();
-
-        tokio::spawn(async move {
-            let (stream, addr) = match self.listener.accept().await {
+        let Self { listener, task } = self;
+        let receive = async move {
+            let (stream, addr) = match listener.accept().await {
                 Ok(s) => s,
                 Err(e) => {
                     warn!("Buffered audio accept failed: {e}");
@@ -186,6 +202,17 @@ impl BufferedAudioProcessor {
             };
             info!(%addr, "Buffered audio client connected");
             receive_loop(stream, &shk, output_config, state4, &handler).await;
+        };
+
+        // Own both futures together. Stop drops the socket even during accept,
+        // and EOF drops the command receiver even if a sender still exists.
+        let delivery = StopDelivery(state);
+        task.spawn(async move {
+            let _delivery = delivery;
+            tokio::select! {
+                () = commands => {}
+                () = receive => {}
+            }
         });
 
         cmd_tx
@@ -307,12 +334,6 @@ async fn receive_loop(
         }
     }
     debug!("Buffered audio receive loop ended");
-    let (lock, cvar) = &*state;
-    if let Ok(mut s) = lock.lock() {
-        s.stopped = true;
-        s.buffer.clear();
-        cvar.notify_all();
-    }
 }
 
 /// Timed playout delivery thread. Wakes on condvar, delivers due frames to AudioSession.

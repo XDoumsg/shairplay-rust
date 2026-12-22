@@ -48,6 +48,7 @@ fn alac_decoder_info(config: &OutputConfig) -> [u8; 48] {
 /// Run the realtime audio receiver loop.
 pub(crate) async fn run(
     socket: UdpSocket,
+    control_peer: std::net::SocketAddr,
     shk: [u8; 32],
     handler: Arc<dyn AudioHandler>,
     output_config: OutputConfig,
@@ -66,9 +67,10 @@ pub(crate) async fn run(
     info!("Realtime ALAC receiver started");
 
     loop {
-        let n = match socket.recv(&mut buf).await {
-            Ok(0) => break,
-            Ok(n) => n,
+        let n = match socket.recv_from(&mut buf).await {
+            Ok((_, source)) if !super::rtp::peer::same_host(control_peer, source) => continue,
+            Ok((0, _)) => break,
+            Ok((n, _)) => n,
             Err(e) => {
                 warn!("Realtime audio recv error: {e}");
                 handler.on_error(&ShairplayError::Network(NetworkError::Io(e)));

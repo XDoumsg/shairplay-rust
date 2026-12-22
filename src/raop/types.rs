@@ -104,6 +104,17 @@ pub struct AudioFormat {
 /// A new [`AudioSession`] is created for each audio stream via
 /// [`audio_init`](AudioHandler::audio_init). The session only receives PCM samples.
 pub trait AudioHandler: Send + Sync + 'static {
+    /// Open a decoder for one negotiated screen audio track. Returning
+    /// None rejects that profile instead of treating the data as ALAC.
+    #[cfg(feature = "video")]
+    fn mirror_decoder(
+        &self,
+        _codec: super::MirrorCodec,
+        _rate: u32,
+    ) -> Option<Box<dyn super::MirrorDecoder>> {
+        None
+    }
+
     /// Called when a new audio stream starts. Return a session to receive PCM data.
     fn audio_init(&self, format: AudioFormat) -> Box<dyn AudioSession>;
 
@@ -215,6 +226,18 @@ impl PairingStore for MemoryPairingStore {
 /// Only receives decoded PCM samples and flush events. All metadata, volume,
 /// and artwork events go to [`AudioHandler`] instead.
 pub trait AudioSession: Send + Sync {
+    /// Selected AAC format and cumulative counts for this session only.
+    /// Missing packets and the silence inserted for them are not decoded units.
+    #[cfg(feature = "video")]
+    fn on_mirror_aac(
+        &mut self,
+        _codec: super::MirrorCodec,
+        _rate: u32,
+        _decoded_units: u64,
+        _rejected_units: u64,
+    ) {
+    }
+
     /// Receive decoded f32 interleaved PCM audio samples.
     fn audio_process(&mut self, samples: &[f32]);
     /// Flush the audio buffer (e.g. on seek).

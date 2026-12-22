@@ -9,10 +9,11 @@ const NTP_UNIX_EPOCH_OFFSET_SECS: u64 = 0x83AA_7E80; // 2_208_988_800
 /// timing requests and sends periodic keepalives. Required for legacy AirPlay
 /// connections where the iPhone expects NTP sync before streaming audio.
 pub(crate) fn spawn_ntp_responder(
+    task: &mut super::rtp::peer::SocketTask,
     tsock: tokio::net::UdpSocket,
     remote_timing: std::net::SocketAddr,
 ) {
-    tokio::spawn(async move {
+    task.spawn(async move {
         let mut buf = [0u8; 128];
 
         let ntp_now = || {
@@ -50,7 +51,8 @@ pub(crate) fn spawn_ntp_responder(
             tokio::select! {
                 result = tsock.recv_from(&mut buf) => {
                     match result {
-                        Ok((len, addr)) if len >= 32 && buf[1] & 0x7f == 0x52 => {
+                        Ok((len, addr)) if super::rtp::peer::same_host(remote_timing, addr)
+                            && len >= 32 && buf[1] & 0x7f == 0x52 => {
                             // Timing request — send response
                             let mut resp = [0u8; 32];
                             resp[..32].copy_from_slice(&buf[..32]);

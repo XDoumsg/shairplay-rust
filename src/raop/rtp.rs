@@ -12,6 +12,10 @@
 //! - **TCP**: single TCP connection with `$`-prefixed interleaved framing.
 //!   No retransmits (reliable transport).
 
+pub(crate) mod peer;
+pub(super) mod udp;
+
+use peer::{PeerListener, SocketTask, same_host};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -30,19 +34,6 @@ const NO_FLUSH: i32 = -42;
 const CTRL_PAYLOAD_TYPE: u8 = 0x56;
 /// Bytes of retransmit header preceding the original RTP packet in a RESEND.
 const RETRANSMIT_HEADER_LEN: usize = 4;
-
-/// Determine the bind address for RTP sockets.
-/// Uses the specific local IP for routable addresses (respects BindConfig).
-/// Falls back to unspecified for link-local IPv6 — the iPhone may send RTP
-/// packets from a different address than the RTSP connection used.
-fn rtp_bind_addr(local: IpAddr) -> IpAddr {
-    match local {
-        IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80 => {
-            IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
-        }
-        other => other,
-    }
-}
 
 fn bind_udp(addr: SocketAddr) -> Result<UdpSocket, ShairplayError> {
     let socket = std::net::UdpSocket::bind(addr).map_err(NetworkError::Io)?;
@@ -88,16 +79,26 @@ struct RtpState {
     flush: i32,
 }
 
-/// Configuration for creating an AP1 RTP session, parsed from SDP.
+/// SDP for classic audio, or an explicitly negotiated screen AAC format.
+pub(crate) enum RtpInput {
+    Sdp {
+        rtpmap: String,
+        fmtp: Option<String>,
+    },
+    #[cfg(feature = "video")]
+    Aac {
+        codec: super::MirrorCodec,
+        rate: u32,
+    },
+}
+
+/// Configuration for creating an RTP session.
 pub(crate) struct RtpConfig {
     /// SDP `c=` remote address string (e.g. "192.168.1.5").
     pub(crate) remote: String,
-    /// Local IP address to bind sockets to.
-    pub(crate) local_addr: IpAddr,
-    /// SDP `a=rtpmap` attribute.
-    pub(crate) rtpmap: String,
-    /// Optional SDP `a=fmtp` attribute. Required for ALAC and unused for L16.
-    pub(crate) fmtp: Option<String>,
+    /// Local control address with its IPv6 zone and an ephemeral port.
+    pub(crate) local_addr: SocketAddr,
+    pub(crate) input: RtpInput,
     /// AES-CBC parameters when encryption was negotiated; `None` for plaintext RTP.
     pub(crate) encryption: Option<RtpEncryption>,
     /// If set, resample decoded audio to this rate.
@@ -125,7 +126,7 @@ pub(crate) struct RaopRtp {
     /// SDP `c=` remote address string (e.g. "192.168.1.5").
     remote: String,
     /// Local IP address to bind sockets to (matches the RTSP connection's interface).
-    local_addr: IpAddr,
+    local_addr: SocketAddr,
     /// If set, resample decoded audio to this rate before delivery.
     output_sample_rate: Option<u32>,
     /// Decoded output stream format (channels + source sample rate).
@@ -136,6 +137,9 @@ pub(crate) struct RaopRtp {
     state: Arc<Mutex<RtpState>>,
     /// Send `true` to shut down the receive task.
     shutdown_tx: Option<watch::Sender<bool>>,
+    /// Wake the mirror UDP loop even when it is waiting on a gap timer.
+    mirror_flush: Option<watch::Sender<i32>>,
+    timing_task: SocketTask,
     /// iPhone's control port (0 = no retransmits).
     control_rport: u16,
     /// Local control port (bound by us).
@@ -171,13 +175,12 @@ impl RaopRtp {
     ///
     /// Returns `None` if the peer-supplied codec configuration is unsupported or malformed.
     pub(crate) fn new(callbacks: Arc<dyn AudioHandler>, config: RtpConfig) -> Option<Self> {
-        let fmtp = config.fmtp.as_deref().unwrap_or_default();
-        let buffer = match config.encryption {
-            Some(encryption) => {
-                RaopBuffer::new(&config.rtpmap, fmtp, &encryption.key, &encryption.iv)
-            }
-            None => RaopBuffer::new_unencrypted(&config.rtpmap, fmtp),
-        }?;
+        #[cfg(feature = "video")]
+        let mirror_flush =
+            matches!(&config.input, RtpInput::Aac { .. }).then(|| watch::channel(NO_FLUSH).0);
+        #[cfg(not(feature = "video"))]
+        let mirror_flush = None;
+        let buffer = RaopBuffer::for_rtp(config.input, config.encryption, callbacks.as_ref())?;
         let format = buffer.format();
         Some(Self {
             handler: callbacks,
@@ -189,6 +192,8 @@ impl RaopRtp {
             buffer: Arc::new(Mutex::new(buffer)),
             state: Arc::new(Mutex::new(RtpState { flush: NO_FLUSH })),
             shutdown_tx: None,
+            mirror_flush,
+            timing_task: SocketTask::default(),
             control_rport: 0,
             control_lport: 0,
             timing_lport: 0,
@@ -217,9 +222,11 @@ impl RaopRtp {
         info!(use_udp, control_rport, timing_rport, remote = %self.remote, "AP1 RTP starting");
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         self.shutdown_tx = Some(shutdown_tx);
+        self.timing_task.stop();
 
         if use_udp {
-            let bind_addr = SocketAddr::new(rtp_bind_addr(self.local_addr), 0);
+            use udp::{Event, Playout};
+            let bind_addr = self.local_addr;
             let csock = bind_udp(bind_addr)?;
             let tsock = bind_udp(bind_addr)?;
             let dsock = bind_udp(bind_addr)?;
@@ -231,7 +238,7 @@ impl RaopRtp {
             let remote_sockaddr = self.remote_socket;
             let mut timing_addr = remote_sockaddr;
             timing_addr.set_port(timing_rport);
-            super::ntp::spawn_ntp_responder(tsock, timing_addr);
+            super::ntp::spawn_ntp_responder(&mut self.timing_task, tsock, timing_addr);
 
             let format = self.format;
             let mut session = self.handler.audio_init(AudioFormat {
@@ -243,22 +250,32 @@ impl RaopRtp {
                 // fall back to the stream's native rate when not resampling.
                 sample_rate: self.output_sample_rate.unwrap_or(format.sample_rate),
             });
+            #[cfg(feature = "video")]
+            if let Ok(buffer) = self.buffer.try_lock() {
+                buffer.report_mirror(session.as_mut());
+            }
 
             #[cfg(feature = "resample")]
-            let mut resampler = make_resampler(
-                self.output_sample_rate,
-                format.sample_rate,
-                format.num_channels as usize,
-            );
+            let output_rate = self.output_sample_rate;
+            #[cfg(feature = "resample")]
+            let new_resampler = move || {
+                make_resampler(
+                    output_rate,
+                    format.sample_rate,
+                    format.num_channels as usize,
+                )
+            };
+            #[cfg(feature = "resample")]
+            let mut resampler = new_resampler();
 
             let buffer = self.buffer.clone();
             let state = self.state.clone();
             // If control_rport is 0, the iPhone doesn't support retransmits.
             let no_resend = control_rport == 0;
-            let _remote_for_task = self.remote.clone();
+            let mirror_flush = self.mirror_flush.as_ref().map(watch::Sender::subscribe);
+            let mut playout = Playout::new(shutdown_rx, mirror_flush, no_resend);
 
             tokio::spawn(async move {
-                let mut shutdown_rx = shutdown_rx;
                 let mut data_packet = [0u8; RAOP_PACKET_LEN];
                 let mut ctrl_packet = [0u8; RAOP_PACKET_LEN];
                 loop {
@@ -272,46 +289,61 @@ impl RaopRtp {
                         }
                     }
 
-                    tokio::select! {
-                        // Data channel: audio RTP packets.
-                        result = dsock.recv_from(&mut data_packet) => {
-                            if let Ok((len, _)) = result
-                                && len >= 12 {
-                                    let mut buf = buffer.lock().await;
-                                    buf.queue(&data_packet[..len], true);
-                                    while let Some(samples) = buf.dequeue(no_resend) {
-                                        {
-                                            #[cfg(feature = "resample")]
-                                            if let Some(ref mut rs) = resampler {
-                                                let resampled = rs.process(samples);
-                                                session.audio_process(&resampled);
-                                            } else {
-                                                session.audio_process(samples);
-                                            }
-                                            #[cfg(not(feature = "resample"))]
-                                            session.audio_process(samples);
-                                        }
-                                    }
+                    // Keep the two input sockets fairly polled against each other.
+                    let incoming = async {
+                        tokio::select! {
+                            result = dsock.recv_from(&mut data_packet) => {
+                                if let Ok((len, source)) = result
+                                    && same_host(remote_sockaddr, source) && len >= 12 {
+                                    return Event::Data(&data_packet[..len]);
                                 }
-                        }
-                        // Control channel: retransmit responses (payload type 0x56).
-                        result = csock.recv_from(&mut ctrl_packet) => {
-                            if let Ok((len, _)) = result
-                                && len >= 12 && (ctrl_packet[1] & !0x80) == CTRL_PAYLOAD_TYPE {
-                                    let mut buf = buffer.lock().await;
-                                    // Retransmit packets have a 4-byte header before the original RTP.
-                                    if len > RETRANSMIT_HEADER_LEN { buf.queue(&ctrl_packet[RETRANSMIT_HEADER_LEN..len], true); }
+                            }
+                            result = csock.recv_from(&mut ctrl_packet) => {
+                                if let Ok((len, source)) = result
+                                    && same_host(remote_sockaddr, source)
+                                    && len >= 12 && (ctrl_packet[1] & !0x80) == CTRL_PAYLOAD_TYPE {
+                                    return Event::Repair(&ctrl_packet[RETRANSMIT_HEADER_LEN..len]);
                                 }
+                            }
                         }
-                        _ = shutdown_rx.changed() => break,
+                        Event::Ignore
+                    };
+                    let event = playout.next(incoming).await;
+                    match event {
+                        Event::Stop => break,
+                        Event::Ignore => continue,
+                        Event::Flush(seq) => {
+                            buffer.lock().await.flush(seq);
+                            #[cfg(feature = "resample")]
+                            {
+                                resampler = new_resampler();
+                            }
+                            session.audio_flush();
+                            continue;
+                        }
+                        _ => {}
                     }
+                    let mut buf = buffer.lock().await;
+                    if !playout.drain(event, &mut buf, |samples| {
+                        #[cfg(feature = "resample")]
+                        if let Some(rs) = &mut resampler {
+                            session.audio_process(&rs.process(samples));
+                            return;
+                        }
+                        session.audio_process(samples);
+                    }) {
+                        continue;
+                    }
+                    #[cfg(feature = "video")]
+                    buf.report_mirror(session.as_mut());
                 }
                 // AudioSession dropped here → triggers cleanup in the app.
             });
         } else {
             // TCP interleaved mode: single connection, `$`-prefixed framing.
-            let listener = bind_tcp(SocketAddr::new(rtp_bind_addr(self.local_addr), 0))?;
+            let listener = bind_tcp(self.local_addr)?;
             self.data_lport = listener.local_addr().map_err(NetworkError::Io)?.port();
+            let listener = PeerListener::new(listener, self.remote_socket);
 
             let format = self.format;
             let mut session = self.handler.audio_init(AudioFormat {
@@ -413,6 +445,11 @@ impl RaopRtp {
 
     /// Request a buffer flush up to the given sequence number.
     pub(crate) fn flush(&self, next_seq: i32) {
+        if let Some(tx) = &self.mirror_flush
+            && tx.send(next_seq).is_ok()
+        {
+            return;
+        }
         let state = self.state.clone();
         tokio::spawn(async move {
             state.lock().await.flush = next_seq;
@@ -421,6 +458,7 @@ impl RaopRtp {
 
     /// Stop the receive task and flush the buffer.
     pub(crate) fn stop(&mut self) {
+        self.timing_task.stop();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
         }

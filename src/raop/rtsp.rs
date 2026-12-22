@@ -4,6 +4,8 @@
 //! Auth, Apple-Challenge, and logging are handled as middleware
 //! before dispatch.
 
+#[cfg(feature = "video")]
+mod tracks;
 use crate::proto::digest;
 use crate::proto::http::{HttpRequest, HttpResponse};
 use crate::raop::handlers_ap1::{self as handlers, RaopConnection};
@@ -367,14 +369,40 @@ fn handle_teardown(
     _request: &HttpRequest,
     response: &mut HttpResponse,
 ) -> Option<Vec<u8>> {
+    #[cfg(feature = "video")]
+    if conn.shared.access.is_some() {
+        match tracks::selected(_request.data().unwrap_or_default()) {
+            Ok(Some(tracks)) => {
+                if tracks.audio {
+                    stop_audio(conn);
+                }
+                if tracks.video {
+                    conn.media_tasks.video.stop();
+                }
+                return None;
+            }
+            Err(()) => {
+                *response =
+                    new_response(400, "Bad Request", _request.header("CSeq").unwrap_or("0"));
+                return None;
+            }
+            Ok(None) => {}
+        }
+    }
     response.add_header("Connection", "close");
     response.set_disconnect(true);
+    stop_audio(conn);
+    None
+}
+
+fn stop_audio(conn: &mut RaopConnection) {
     if let Some(mut rtp) = conn.raop_rtp.take() {
         rtp.stop();
     }
     #[cfg(feature = "ap2")]
-    if let Some(cmd) = &conn.playout_cmd {
+    if let Some(cmd) = conn.playout_cmd.take() {
         let _ = cmd.send(crate::raop::buffered_audio::PlayoutCommand::Stop);
     }
-    None
+    #[cfg(feature = "ap2")]
+    conn.media_tasks.audio.stop();
 }

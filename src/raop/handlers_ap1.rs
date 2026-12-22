@@ -15,6 +15,9 @@ use crate::crypto::pairing_homekit::{PairVerifyServer, SrpServer};
 
 /// Per-connection state for RTSP handler dispatch. Equivalent to raop_conn_t.
 pub(crate) struct RaopConnection {
+    #[cfg(feature = "ap2")]
+    pub(crate) media_tasks: super::rtp::peer::MediaTasks,
+    pub(crate) local_scope_id: u32,
     pub(crate) raop_rtp: Option<RaopRtp>,
     #[cfg(feature = "fairplay")]
     pub(crate) fairplay: FairPlay,
@@ -67,19 +70,13 @@ pub(crate) fn ip_from_bytes(bytes: &[u8]) -> std::net::IpAddr {
     }
 }
 
-/// Returns a bind address for sub-listeners (buffered audio, event channel, etc.).
-/// Uses the specific local IP for routable addresses (respects BindConfig).
-/// Falls back to unspecified for link-local IPv6.
-#[cfg(feature = "ap2")]
+/// Keep the control socket's local address and IPv6 interface for every inlet.
 pub(crate) fn bind_addr_for(conn: &RaopConnection) -> std::net::SocketAddr {
-    let ip = local_ip_from(conn);
-    let bind_ip = match ip {
-        std::net::IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80 => {
-            std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
-        }
-        other => other,
-    };
-    std::net::SocketAddr::new(bind_ip, 0)
+    let mut address = std::net::SocketAddr::new(local_ip_from(conn), 0);
+    if let std::net::SocketAddr::V6(addr) = &mut address {
+        addr.set_scope_id(conn.local_scope_id);
+    }
+    address
 }
 /// AP1 pair-setup: return Ed25519 public key.
 pub(crate) fn handle_pair_setup(
@@ -320,9 +317,11 @@ pub(crate) fn handle_announce(
         conn.shared.handler.clone(),
         crate::raop::rtp::RtpConfig {
             remote: remote.to_string(),
-            local_addr: local_ip_from(conn),
-            rtpmap: rtpmap.to_string(),
-            fmtp: fmtp.map(str::to_owned),
+            local_addr: bind_addr_for(conn),
+            input: super::rtp::RtpInput::Sdp {
+                rtpmap: rtpmap.to_string(),
+                fmtp: fmtp.map(str::to_owned),
+            },
             encryption,
             output_sample_rate: conn.shared.output_sample_rate,
             remote_socket: conn.remote_socket,
@@ -514,6 +513,7 @@ mod tests {
 
     fn test_connection(handler: Arc<RecordingHandler>) -> RaopConnection {
         let shared = Arc::new(RaopShared {
+            access: None,
             rsakey: Arc::new(RsaKey::from_pem(include_str!("../../airport.key")).unwrap()),
             pairing: Arc::new(Pairing::generate().unwrap()),
             hwaddr: vec![0u8; 6],
@@ -527,6 +527,9 @@ mod tests {
         });
         let pairing = shared.pairing.create_session();
         RaopConnection {
+            #[cfg(feature = "ap2")]
+            media_tasks: Default::default(),
+            local_scope_id: 0,
             raop_rtp: None,
             fairplay: FairPlay::new(),
             pairing,

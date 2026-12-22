@@ -3,6 +3,9 @@
 //! Platform-conditional: uses `astro-dnssd` (native Bonjour) on macOS,
 //! `mdns-sd` (pure Rust) on Linux and other platforms.
 
+// AirPlay Lite: expose ordered TXT bytes without invoking the mDNS publisher.
+mod txt;
+
 use crate::error::NetworkError;
 use crate::net::mdns_scope::{MdnsScopeApplied, ScopePlan};
 use crate::raop::config::Ap1Advertisement;

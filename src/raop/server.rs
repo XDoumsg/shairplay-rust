@@ -63,6 +63,7 @@ fn derive_pi_from_hwaddr(hwaddr: &[u8]) -> String {
 
 /// Builder for [`RaopServer`].
 pub struct RaopServerBuilder {
+    policy: Option<crate::net::access::Controller>,
     max_clients: usize,
     hwaddr: Option<Vec<u8>>,
     password: Option<String>,
@@ -86,6 +87,10 @@ pub struct RaopServerBuilder {
     pin: Option<String>,
     #[cfg(feature = "video")]
     video_handler: Option<Arc<dyn crate::raop::video::VideoHandler>>,
+    #[cfg(feature = "video")]
+    display_size: Option<(u32, u32)>,
+    #[cfg(feature = "video")]
+    display_fps: Option<u8>,
     #[cfg(feature = "hls")]
     hls_handler: Option<Arc<dyn crate::raop::hls::HlsHandler>>,
 }
@@ -100,6 +105,7 @@ impl RaopServerBuilder {
     /// Create a new builder with default settings.
     pub fn new() -> Self {
         Self {
+            policy: None,
             max_clients: 10,
             hwaddr: None,
             password: None,
@@ -123,6 +129,10 @@ impl RaopServerBuilder {
             pin: None,
             #[cfg(feature = "video")]
             video_handler: None,
+            #[cfg(feature = "video")]
+            display_size: None,
+            #[cfg(feature = "video")]
+            display_fps: None,
             #[cfg(feature = "hls")]
             hls_handler: None,
         }
@@ -295,6 +305,22 @@ impl RaopServerBuilder {
         self
     }
 
+    #[cfg(feature = "video")]
+    /// Set the virtual display dimensions advertised by `/info`, in pixels.
+    /// A zero dimension restores the default display. This does not resize frames.
+    pub fn display_size(mut self, width: u32, height: u32) -> Self {
+        self.display_size = (width > 0 && height > 0).then_some((width, height));
+        self
+    }
+
+    /// Advertise a maximum screen frame rate to new senders via `/info`.
+    /// Accepts 30, 60 or 120. The source chooses the actual cadence.
+    #[cfg(feature = "video")]
+    pub fn display_fps(mut self, fps: u8) -> Self {
+        self.display_fps = Some(fps);
+        self
+    }
+
     #[cfg(feature = "hls")]
     /// Set an HLS handler for YouTube/video URL playback.
     pub fn hls_handler(mut self, handler: Arc<dyn crate::raop::hls::HlsHandler>) -> Self {
@@ -302,10 +328,51 @@ impl RaopServerBuilder {
         self
     }
 
+    /// Add per-connection consent and require a protected transport for remote media.
+    pub fn access_policy(mut self, policy: Arc<dyn crate::net::access::Policy>) -> Self {
+        self.policy = Some(crate::net::access::Controller::new(
+            policy,
+            crate::net::access::Profile::Protected,
+        ));
+        self
+    }
+
+    /// Add scoped, per-connection desktop consent to the upstream player’s
+    /// transient screen-mirroring profile. Requires a dedicated private listener.
+    /// Never selected implicitly on a pairing failure.
+    #[cfg(feature = "video")]
+    pub fn transient_mirror_policy(mut self, policy: Arc<dyn crate::net::access::Policy>) -> Self {
+        self.policy = Some(crate::net::access::Controller::new(
+            policy,
+            crate::net::access::Profile::TransientMirror,
+        ));
+        self
+    }
+
     /// Build the server with the given audio handler.
     pub fn build(self, handler: Arc<dyn AudioHandler>) -> Result<RaopServer, ShairplayError> {
+        #[cfg(feature = "video")]
+        if !matches!(self.display_fps, None | Some(30 | 60 | 120)) {
+            return Err(ServerError::InvalidConfiguration("unsupported display frame rate").into());
+        }
         #[cfg(feature = "diagnostic-headers")]
         self.header_diagnostics.validate()?;
+        #[cfg(feature = "video")]
+        if self
+            .policy
+            .as_ref()
+            .is_some_and(|c| c.profile == crate::net::access::Profile::TransientMirror)
+            && (self.pin.is_some()
+                || self.pairing_store.is_some()
+                || self.password.is_some()
+                || self.mode != AirPlayMode::AirPlay2
+                || self.video_handler.is_none()
+                || !matches!(self.bind.bind_addrs.as_slice(), [std::net::IpAddr::V4(a)] if a.is_private() || a.is_loopback()))
+        {
+            return Err(ServerError::InvalidConfiguration(
+                "transient mirroring requires one private address, video, a fresh identity and local consent",
+            ).into());
+        }
         if self.max_clients == 0 {
             return Err(ServerError::MaxClients(0).into());
         }
@@ -363,6 +430,7 @@ impl RaopServerBuilder {
         });
 
         let shared = Arc::new(RaopShared {
+            access: self.policy,
             rsakey,
             pairing,
             hwaddr: hwaddr.clone(),
@@ -381,6 +449,12 @@ impl RaopServerBuilder {
             pin: self.pin,
             #[cfg(feature = "video")]
             video_handler: self.video_handler,
+            #[cfg(feature = "video")]
+            display_size: self.display_size,
+            #[cfg(feature = "video")]
+            display_fps: self
+                .display_fps
+                .map_or(super::config::MIRRORING_FPS, i64::from),
             #[cfg(feature = "video")]
             video_ekey: Arc::new(std::sync::RwLock::new(None)),
             #[cfg(feature = "video")]
@@ -441,6 +515,36 @@ impl RaopServer {
         RaopServerBuilder::new()
     }
 
+    /// Start an application-managed receiver on one explicit interface.
+    /// The caller owns the scoped DNS-SD lease. No global mDNS or PTP sockets.
+    #[cfg(feature = "video")]
+    pub async fn start_managed(&mut self) -> Result<AirPlayServiceInfo, ShairplayError> {
+        if self.bind.bind_addrs.len() != 1
+            || self.bind.bind_addrs[0].is_unspecified()
+            || self.shared.access.is_none()
+            || self.shared.video_handler.is_none()
+            || self.mode != AirPlayMode::AirPlay2
+            || (!self.bind.bind_addrs[0].is_loopback()
+                && self
+                    .shared
+                    .access
+                    .as_ref()
+                    .is_some_and(|policy| policy.profile == crate::net::access::Profile::Protected)
+                && self.shared.pin.as_ref().is_none_or(String::is_empty))
+        {
+            return Err(ServerError::InvalidConfiguration(
+                "managed mirror requires one address, admission policy, video and LAN pairing",
+            )
+            .into());
+        }
+        self.httpd.start(self.bind.port).await?;
+        let info = self.service_info();
+        if let Some(policy) = &self.shared.access {
+            policy.cache_records(&info);
+        }
+        Ok(info)
+    }
+
     /// Start the server: bind ports, register mDNS services, begin accepting connections.
     ///
     /// mDNS registration is skipped when the `CI` environment variable is set
@@ -449,6 +553,18 @@ impl RaopServer {
     /// A [`MdnsScope`] that cannot be resolved to interfaces fails here, before any
     /// port is bound.
     pub async fn start(&mut self) -> Result<(), ShairplayError> {
+        #[cfg(feature = "video")]
+        if self
+            .shared
+            .access
+            .as_ref()
+            .is_some_and(|policy| policy.profile == crate::net::access::Profile::TransientMirror)
+        {
+            return Err(ServerError::InvalidConfiguration(
+                "transient mirror requires managed startup and scoped publication",
+            )
+            .into());
+        }
         // Validated even when mDNS registration is skipped, so a wrong scope never
         // depends on the environment.
         let scope_plan = mdns_scope::plan(&self.mdns_scope)?;

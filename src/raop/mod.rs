@@ -7,6 +7,10 @@ pub mod audio_pipeline;
 #[cfg(feature = "pipewire-auth-setup-compat")]
 mod auth_setup;
 pub mod buffer;
+#[cfg(feature = "video")]
+mod mirror_audio;
+#[cfg(feature = "video")]
+pub use mirror_audio::{MirrorCodec, MirrorDecoder};
 #[cfg(feature = "ap2")]
 pub mod buffered_audio;
 #[cfg(feature = "ap2")]

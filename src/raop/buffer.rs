@@ -1,14 +1,17 @@
 //! AP1 RTP packet buffer with AES-CBC decryption and codec decode to f32.
 //!
 //! Incoming RTP packets are queued by sequence number into a fixed-size circular
-//! buffer. Each packet is decrypted (AES-128-CBC) and decoded on arrival — either
-//! ALAC (`a=rtpmap:… AppleLossless`) or raw PCM (`a=rtpmap:… L16/<rate>/<ch>`).
+//! buffer. ALAC and raw PCM are decoded on arrival. Stateful AAC is decoded
+//! on dequeue, after packet reordering.
 //! The consumer dequeues packets in order, with silence substitution for missing
 //! packets and optional retransmit requests for gaps.
 
 use crate::codec::alac::{AlacConfig, AlacDecoder};
 use aes::cipher::{BlockModeDecrypt, KeyIvInit};
 use std::borrow::Cow;
+
+#[cfg(feature = "video")]
+mod gaps;
 
 /// AES-128 key length in bytes.
 pub const RAOP_AESKEY_LEN: usize = 16;
@@ -52,6 +55,8 @@ pub(crate) struct StreamFormat {
 
 /// The negotiated wire codec plus its decoder state.
 enum Codec {
+    #[cfg(feature = "video")]
+    Mirror(super::mirror_audio::Track),
     /// Apple Lossless — the classic AirPlay codec. Also covers PipeWire's
     /// `raop.audio.codec=PCM`, which is really uncompressed-ALAC on the wire.
     Alac {
@@ -70,6 +75,10 @@ enum CodecConfig {
 
 /// A single slot in the circular buffer holding one decoded audio frame.
 struct BufferEntry {
+    #[cfg(feature = "video")]
+    unit: super::mirror_audio::Unit,
+    #[cfg(feature = "video")]
+    arrival: gaps::Arrival,
     /// Whether this slot contains a valid decoded frame.
     available: bool,
     /// RTP flags byte (first byte of RTP header).
@@ -213,6 +222,37 @@ pub struct RaopBuffer {
 }
 
 impl RaopBuffer {
+    pub(super) fn for_rtp(
+        input: super::rtp::RtpInput,
+        encryption: Option<super::rtp::RtpEncryption>,
+        _handler: &dyn super::AudioHandler,
+    ) -> Option<Self> {
+        use super::rtp::RtpInput;
+        let aes = encryption.map(|e| AesSession {
+            key: e.key,
+            iv: e.iv,
+        });
+        match input {
+            RtpInput::Sdp { rtpmap, fmtp } => {
+                Self::build(&rtpmap, fmtp.as_deref().unwrap_or_default(), aes)
+            }
+            #[cfg(feature = "video")]
+            RtpInput::Aac { codec, rate } => {
+                let decoder = _handler.mirror_decoder(codec, rate)?;
+                let samples = codec.frames() as usize * 2;
+                let track = super::mirror_audio::Track::new(codec, rate, decoder);
+                Some(Self::allocate(Codec::Mirror(track), samples, samples, aes))
+            }
+        }
+    }
+
+    #[cfg(feature = "video")]
+    pub(super) fn report_mirror(&self, session: &mut dyn super::AudioSession) {
+        if let Codec::Mirror(track) = &self.codec {
+            track.report(session);
+        }
+    }
+
     /// Create a new encrypted buffer from SDP parameters and AES session keys.
     ///
     /// `rtpmap` selects the codec (`AppleLossless` → ALAC, `L16/...` → PCM);
@@ -266,8 +306,21 @@ impl RaopBuffer {
             }
         };
 
+        Some(Self::allocate(codec, frame_capacity, silence_samples, aes))
+    }
+
+    fn allocate(
+        codec: Codec,
+        frame_capacity: usize,
+        silence_samples: usize,
+        aes: Option<AesSession>,
+    ) -> Self {
         let entries = (0..RAOP_BUFFER_LENGTH)
             .map(|_| BufferEntry {
+                #[cfg(feature = "video")]
+                unit: super::mirror_audio::Unit::default(),
+                #[cfg(feature = "video")]
+                arrival: gaps::Arrival::None,
                 available: false,
                 flags: 0,
                 entry_type: 0,
@@ -279,7 +332,7 @@ impl RaopBuffer {
             })
             .collect();
 
-        Some(Self {
+        Self {
             aes,
             codec,
             is_empty: true,
@@ -288,12 +341,17 @@ impl RaopBuffer {
             entries,
             frame_capacity,
             silence_samples,
-        })
+        }
     }
 
     /// Returns the output stream format (channels + source sample rate).
     pub(crate) fn format(&self) -> StreamFormat {
         match &self.codec {
+            #[cfg(feature = "video")]
+            Codec::Mirror(track) => StreamFormat {
+                num_channels: 2,
+                sample_rate: track.rate,
+            },
             Codec::Alac { config, .. } => StreamFormat {
                 num_channels: config.num_channels,
                 sample_rate: config.sample_rate,
@@ -321,6 +379,16 @@ impl RaopBuffer {
             ((data[2] as u16) << 8) | data[3] as u16
         } else {
             self.first_seqnum
+        };
+
+        #[cfg(feature = "video")]
+        let arrival = if use_seqnum && matches!(self.codec, Codec::Mirror(_)) {
+            if datalen == 12 {
+                return self.queue_header(seqnum, data);
+            }
+            gaps::Arrival::Payload(tokio::time::Instant::now())
+        } else {
+            gaps::Arrival::None
         };
 
         // Drop packets older than our current window.
@@ -367,6 +435,14 @@ impl RaopBuffer {
         // Decode into the slot's f32 buffer.
         let capacity = self.frame_capacity;
         let num_samples = match &mut self.codec {
+            #[cfg(feature = "video")]
+            Codec::Mirror(_) => {
+                if !self.entries[idx].unit.store(&packet_buf) {
+                    return -1;
+                }
+                self.entries[idx].arrival = arrival;
+                0
+            }
             Codec::Alac { decoder, .. } => {
                 // ALAC decode → S16LE, then convert to f32 samples.
                 let mut s16_buf = vec![0u8; capacity * 2];
@@ -440,20 +516,60 @@ impl RaopBuffer {
     /// Returns the decoded f32 audio samples, or `None` if the buffer is empty.
     /// If the next frame is missing and `no_resend` is false, returns `None`
     /// to allow time for a retransmit. If `no_resend` is true (or the buffer
-    /// is full), substitutes silence for the missing frame.
+    /// is full), substitutes silence for the missing frame. UDP mirror AAC
+    /// also substitutes silence when the missing packet's deadline expires.
     pub fn dequeue(&mut self, no_resend: bool) -> Option<&[f32]> {
+        loop {
+            let (idx, len) = self.take_next(no_resend)?;
+            if len != 0 {
+                return Some(&self.entries[idx].audio_buffer[..len]);
+            }
+            // A rejected unit or a confirmed empty header consumes a sequence
+            // number without producing a PCM callback.
+        }
+    }
+
+    fn take_next(&mut self, no_resend: bool) -> Option<(usize, usize)> {
         let buflen = seqnum_cmp(self.last_seqnum, self.first_seqnum) as i32 + 1;
         if self.is_empty || buflen <= 0 {
             return None;
         }
 
         let idx = self.first_seqnum as usize % RAOP_BUFFER_LENGTH;
+        #[cfg(feature = "video")]
+        if self.entries[idx].arrival == gaps::Arrival::Header(self.first_seqnum) {
+            // A newer payload has advanced last_seqnum past this placeholder.
+            self.entries[idx].arrival = gaps::Arrival::None;
+            self.first_seqnum = self.first_seqnum.wrapping_add(1);
+            return Some((idx, 0));
+        }
+
         // Wait for retransmit unless buffer is full or retransmits are disabled.
         if !no_resend && !self.entries[idx].available && (buflen as usize) < RAOP_BUFFER_LENGTH {
+            #[cfg(feature = "video")]
+            if self
+                .mirror_deadline()
+                .is_none_or(|at| tokio::time::Instant::now() < at)
+            {
+                return None;
+            }
+            #[cfg(not(feature = "video"))]
             return None;
         }
 
         self.first_seqnum = self.first_seqnum.wrapping_add(1);
+
+        #[cfg(feature = "video")]
+        if let Codec::Mirror(track) = &mut self.codec {
+            let entry = &mut self.entries[idx];
+            if entry.available {
+                entry.available = false;
+                entry.arrival = gaps::Arrival::None;
+                let ok = track.decode(&mut entry.unit, &mut entry.audio_buffer);
+                return Some((idx, if ok { self.frame_capacity } else { 0 }));
+            }
+            track.reset();
+        }
 
         // Substitute silence for missing frames.
         if !self.entries[idx].available {
@@ -464,7 +580,7 @@ impl RaopBuffer {
         self.entries[idx].available = false;
         let len = self.entries[idx].audio_buffer_len;
         self.entries[idx].audio_buffer_len = 0;
-        Some(&self.entries[idx].audio_buffer[..len])
+        Some((idx, len))
     }
 
     /// Flush the buffer, discarding all queued frames.
@@ -472,7 +588,16 @@ impl RaopBuffer {
     /// If `next_seq` is a valid 16-bit value (0..=0xFFFF), the buffer resets
     /// to expect that sequence number next. Otherwise the buffer is fully emptied.
     pub fn flush(&mut self, next_seq: i32) {
+        #[cfg(feature = "video")]
+        if let Codec::Mirror(track) = &mut self.codec {
+            track.reset();
+        }
         for entry in &mut self.entries {
+            #[cfg(feature = "video")]
+            {
+                entry.unit.clear();
+                entry.arrival = gaps::Arrival::None;
+            }
             entry.available = false;
             entry.audio_buffer_len = 0;
         }

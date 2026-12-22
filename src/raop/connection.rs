@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 /// Shared state passed to each connection.
 pub(crate) struct RaopShared {
+    pub(crate) access: Option<crate::net::access::Controller>,
     pub(crate) rsakey: Arc<RsaKey>,
     pub(crate) pairing: Arc<Pairing>,
     pub(crate) hwaddr: Vec<u8>,
@@ -40,6 +41,10 @@ pub(crate) struct RaopShared {
     pub(crate) pin: Option<String>,
     #[cfg(feature = "video")]
     pub(crate) video_handler: Option<Arc<dyn crate::raop::video::VideoHandler>>,
+    #[cfg(feature = "video")]
+    pub(crate) display_size: Option<(u32, u32)>,
+    #[cfg(feature = "video")]
+    pub(crate) display_fps: i64,
     /// Shared video encryption keys — set by audio SETUP, read by video SETUP.
     #[cfg(feature = "video")]
     pub(crate) video_ekey: Arc<std::sync::RwLock<Option<[u8; 16]>>>,
@@ -91,6 +96,9 @@ fn new_raop_connection(
     remote: SocketAddr,
 ) -> handlers::RaopConnection {
     handlers::RaopConnection {
+        #[cfg(feature = "ap2")]
+        media_tasks: super::rtp::peer::MediaTasks::default(),
+        local_scope_id: super::rtp::peer::scope_id(local),
         raop_rtp: None,
         #[cfg(feature = "fairplay")]
         fairplay: FairPlay::new(),
@@ -129,9 +137,14 @@ impl HttpdCallbacks for RaopShared {
         local: SocketAddr,
         remote: SocketAddr,
     ) -> Option<Box<dyn ConnectionHandler>> {
+        let access = match &self.access {
+            Some(controller) => Some(controller.open(local, remote)?),
+            None => None,
+        };
         let remote_str = remote.ip().to_string();
         self.handler.on_client_connected(&remote_str);
         Some(Box::new(RaopConnectionHandler {
+            access,
             conn: new_raop_connection(self, local, remote),
             remote_addr: remote_str,
             connected_at: std::time::Instant::now(),
@@ -145,6 +158,7 @@ impl HttpdCallbacks for RaopShared {
 
 struct RaopConnectionHandler {
     conn: handlers::RaopConnection,
+    access: Option<crate::net::access::Session>,
     remote_addr: String,
     /// Connection-start instant, used to log per-request elapsed time for
     /// connect-latency diagnostics (AP2 PTP-sync wait vs AP1 fast path).
@@ -165,6 +179,9 @@ impl Drop for RaopConnectionHandler {
 }
 
 impl ConnectionHandler for RaopConnectionHandler {
+    fn access(&mut self) -> Option<&mut crate::net::access::Session> {
+        self.access.as_mut()
+    }
     #[cfg(feature = "pipewire-auth-setup-compat")]
     fn request_body_policy(
         &self,

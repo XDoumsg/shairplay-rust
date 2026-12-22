@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use tokio::io::AsyncReadExt;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tracing::{debug, info, trace, warn};
 
 use crate::crypto::video_cipher::VideoCipher;
@@ -62,7 +62,7 @@ async fn read_with_timeout(stream: &mut TcpStream, buffer: &mut [u8], part: &str
 
 /// Run the video stream receiver. Accepts one TCP connection and processes packets.
 pub(crate) async fn run(
-    listener: TcpListener,
+    listener: super::rtp::peer::PeerListener,
     cipher: VideoCipher,
     session: Box<dyn VideoSession>,
 ) {

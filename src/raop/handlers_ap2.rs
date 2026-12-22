@@ -8,6 +8,7 @@ use crate::error::{ProtocolError, ShairplayError};
 use crate::proto::http::{HttpRequest, HttpResponse};
 #[cfg(feature = "video")]
 use crate::raop::rtp::RaopRtp;
+use crate::raop::rtp::peer::PeerListener;
 
 use super::handlers_ap1::{RaopConnection, bind_addr_for, local_ip_from};
 
@@ -34,7 +35,8 @@ impl RaopConnection {
         event_channel_cipher: crate::crypto::chacha_transport::EncryptedChannel,
         rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     ) {
-        tokio::spawn(async move {
+        let event_listener = PeerListener::new(event_listener, self.remote_socket);
+        self.media_tasks.event.spawn(async move {
             if let Ok((stream, addr)) = event_listener.accept().await {
                 tracing::info!(%addr, "RC event channel client connected");
                 crate::raop::event_channel::EventChannel::handle_stream(
@@ -247,14 +249,18 @@ pub(crate) fn handle_info(
     // Video: advertise a display so the iPhone offers screen mirroring
     #[cfg(feature = "video")]
     if conn.shared.video_handler.is_some() {
-        let display = plist::Dictionary::from_iter([
+        let (width, height) = conn.shared.display_size.map_or(
+            (config::MIRRORING_WIDTH, config::MIRRORING_HEIGHT),
+            |(w, h)| (i64::from(w), i64::from(h)),
+        );
+        let mut display = plist::Dictionary::from_iter([
             (
                 "widthPixels".to_string(),
-                plist::Value::Integer(config::MIRRORING_WIDTH.into()),
+                plist::Value::Integer(width.into()),
             ),
             (
                 "heightPixels".to_string(),
-                plist::Value::Integer(config::MIRRORING_HEIGHT.into()),
+                plist::Value::Integer(height.into()),
             ),
             (
                 "uuid".to_string(),
@@ -262,17 +268,26 @@ pub(crate) fn handle_info(
             ),
             (
                 "maxFPS".to_string(),
-                plist::Value::Integer(config::MIRRORING_FPS.into()),
+                plist::Value::Integer(conn.shared.display_fps.into()),
             ),
             (
                 "features".to_string(),
                 plist::Value::Integer(config::MIRRORING_FEATURES.into()),
             ),
         ]);
+        if conn.shared.display_size.is_some() {
+            display.insert("width".into(), plist::Value::Integer(width.into()));
+            display.insert("height".into(), plist::Value::Integer(height.into()));
+        }
         dict.insert(
             "displays".into(),
             plist::Value::Array(vec![plist::Value::Dictionary(display)]),
         );
+    }
+
+    #[cfg(feature = "video")]
+    if let Some(policy) = &conn.shared.access {
+        policy.add_txt(_request.url().unwrap_or_default(), &mut dict);
     }
 
     response.set_plist_body(&dict)
@@ -561,7 +576,8 @@ fn setup_initial(conn: &mut RaopConnection, dict: &plist::Dictionary) -> Option<
             }
 
             let sender = crate::raop::event_channel::EventSender::from_tx(tx);
-            tokio::spawn(async move {
+            let event_listener = PeerListener::new(event_listener, conn.remote_socket);
+            conn.media_tasks.event.spawn(async move {
                 if let Ok((stream, addr)) = event_listener.accept().await {
                     tracing::info!(%addr, "Event channel client connected");
                     crate::raop::event_channel::EventChannel::handle_stream(
@@ -602,7 +618,11 @@ fn setup_initial(conn: &mut RaopConnection, dict: &plist::Dictionary) -> Option<
                 let local_port = tsock.local_addr().ok()?.port();
                 let mut remote_timing = conn.remote_socket;
                 remote_timing.set_port(timing_rport);
-                crate::raop::ntp::spawn_ntp_responder(tsock, remote_timing);
+                crate::raop::ntp::spawn_ntp_responder(
+                    &mut conn.media_tasks.timing,
+                    tsock,
+                    remote_timing,
+                );
                 Some(local_port)
             })
             .unwrap_or(0);
@@ -623,7 +643,7 @@ fn setup_initial(conn: &mut RaopConnection, dict: &plist::Dictionary) -> Option<
 }
 
 #[cfg(feature = "ap2")]
-/// Stream type 96 — realtime ALAC (ChaCha20 per-packet), or legacy AES-CBC ALAC under `video`.
+/// Stream type 96 — realtime ALAC, or negotiated mirror audio under `video`.
 fn setup_stream_realtime(
     conn: &mut RaopConnection,
     stream0: &plist::Dictionary,
@@ -681,8 +701,10 @@ fn setup_stream_realtime(
             max_channels: conn.shared.output_max_channels,
         };
 
-        let handle = tokio::spawn(crate::raop::realtime_audio::run(
+        let audio = &mut conn.media_tasks.audio;
+        let handle = audio.spawn(crate::raop::realtime_audio::run(
             socket,
+            conn.remote_socket,
             shk_arr,
             handler,
             output_config,
@@ -692,25 +714,26 @@ fn setup_stream_realtime(
 
         stream_resp.insert("dataPort".into(), plist::Value::Integer(audio_port.into()));
     } else {
-        // Legacy ALAC — only available with video feature (UxPlay-style features).
+        // Screen audio may be ALAC, AAC-ELD or AAC-LC.
         #[cfg(feature = "video")]
         {
+            let selection = super::mirror_audio::select(stream0)?;
             tracing::info!(
                 stream_type = 96,
-                sample_rate = sr,
-                "Legacy ALAC (AES-CBC via ekey)"
+                sample_rate = selection.rate,
+                samples_per_frame = selection.frames,
+                aac = ?selection.aac,
+                "Screen audio"
             );
 
             let aes_key = conn.ekey.unwrap_or([0u8; 16]);
             let aes_iv = conn.eiv.unwrap_or([0u8; 16]);
-            let fmtp = format!("96 {spf} 0 16 40 10 14 2 255 0 0 {sr}");
             conn.raop_rtp = RaopRtp::new(
                 conn.shared.handler.clone(),
                 crate::raop::rtp::RtpConfig {
                     remote: conn.remote_socket.ip().to_string(),
-                    local_addr: local_ip_from(conn),
-                    rtpmap: "96 AppleLossless".to_string(),
-                    fmtp: Some(fmtp),
+                    local_addr: bind_addr_for(conn),
+                    input: selection.input(),
                     encryption: Some(crate::raop::rtp::RtpEncryption {
                         key: aes_key,
                         iv: aes_iv,
@@ -719,7 +742,8 @@ fn setup_stream_realtime(
                     remote_socket: conn.remote_socket,
                 },
             );
-            if let Some(rtp) = &mut conn.raop_rtp {
+            {
+                let rtp = conn.raop_rtp.as_mut()?;
                 let control_port = stream0
                     .get("controlPort")
                     .and_then(|v| v.as_unsigned_integer())
@@ -786,7 +810,10 @@ fn setup_stream_buffered(
         max_channels: conn.shared.output_max_channels,
     };
 
-    let proc = crate::raop::buffered_audio::BufferedAudioProcessor { listener };
+    let proc = crate::raop::buffered_audio::BufferedAudioProcessor {
+        listener: PeerListener::new(listener, conn.remote_socket),
+        task: &mut conn.media_tasks.audio,
+    };
     let cmd_tx = proc.start(shk_arr, output_config, handler);
     conn.playout_cmd = Some(cmd_tx.clone());
     conn.shared.set_active_audio(Box::new(move || {
@@ -817,7 +844,8 @@ fn setup_stream_rc(
         let data_port = data_listener.local_addr().ok()?.port();
         tracing::debug!(data_port, "RC data channel opened");
 
-        tokio::spawn(async move {
+        let data_listener = PeerListener::new(data_listener, conn.remote_socket);
+        conn.media_tasks.data.spawn(async move {
             if let Ok((_, addr)) = data_listener.accept().await {
                 tracing::info!(%addr, "RC data channel client connected");
             }
@@ -900,8 +928,11 @@ fn setup_stream_video(
     tracing::info!(video_port, "Video stream TCP port opened");
 
     if let Some(vh) = &conn.shared.video_handler {
+        let listener = PeerListener::new(listener, conn.remote_socket);
         let session = vh.video_init();
-        tokio::spawn(crate::raop::video_stream::run(listener, cipher, session));
+        conn.media_tasks
+            .video
+            .spawn(crate::raop::video_stream::run(listener, cipher, session));
     }
 
     stream_resp.insert("dataPort".into(), plist::Value::Integer(video_port.into()));

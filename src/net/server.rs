@@ -204,6 +204,10 @@ pub(crate) trait HttpdCallbacks: Send + Sync + 'static {
 
 /// Per-connection request handler. Equivalent to conn_request + conn_destroy.
 pub(crate) trait ConnectionHandler: Send {
+    /// Extra host policy, absent on an ordinary upstream receiver.
+    fn access(&mut self) -> Option<&mut super::access::Session> {
+        None
+    }
     /// Handle an HTTP/RTSP request and return the response.
     fn conn_request(&mut self, request: &HttpRequest) -> HttpResponse;
 
@@ -374,7 +378,7 @@ async fn bind_listener(
     }
 }
 /// Dispatch every complete request currently buffered and write its response.
-async fn send_completed_responses<S: AsyncWrite + Unpin>(
+async fn send_completed_responses<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     handler: &mut dyn ConnectionHandler,
     pending: &mut PendingRequest,
@@ -386,8 +390,36 @@ async fn send_completed_responses<S: AsyncWrite + Unpin>(
         let url = request.url().unwrap_or("?").to_string();
         tracing::debug!(%method, %url, body_len = request.data().map_or(0, <[u8]>::len), "RTSP request");
         config.trace_request(request, handler.is_encrypted());
-        let response = handler.conn_request(request);
+        let protected = handler.is_encrypted();
+        let decision = if let Some(session) = handler.access() {
+            // EOF or another read cancels a pending permission immediately.
+            let mut next = [0; 1];
+            tokio::select! {
+                biased;
+                allowed = session.allow(&method, &url, protected) => allowed,
+                _ = stream.read(&mut next) => return false,
+            }
+        } else {
+            Ok(())
+        };
+        let response = match decision {
+            Ok(()) => handler.conn_request(request),
+            Err(code) => {
+                let message = match code {
+                    409 => "Conflict",
+                    454 => "Session Not Found",
+                    _ => "Forbidden",
+                };
+                let mut reply = HttpResponse::new("RTSP/1.0", code, message);
+                reply.add_header("CSeq", request.header("CSeq").unwrap_or("0"));
+                reply.finish(None);
+                reply
+            }
+        };
         let status = response.status_code();
+        if let Some(session) = handler.access() {
+            session.report(&method, &url, status);
+        }
         tracing::debug!(%method, %url, status, "RTSP response");
         let response_encrypted = handler.is_encrypted();
         config.trace_response(&response, response_encrypted);
