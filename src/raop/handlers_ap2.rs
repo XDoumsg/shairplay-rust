@@ -1,5 +1,8 @@
 //! AP2 RTSP request handlers — pairing, encrypted SETUP, buffered audio, video.
 
+#[cfg(feature = "video")]
+mod display;
+
 use crate::codec::alac::AlacFormat;
 use crate::crypto::pairing_homekit::{self, PairVerifyServer, SrpServer};
 #[cfg(feature = "video")]
@@ -249,40 +252,8 @@ pub(crate) fn handle_info(
     // Video: advertise a display so the iPhone offers screen mirroring
     #[cfg(feature = "video")]
     if conn.shared.video_handler.is_some() {
-        let (width, height) = conn.shared.display_size.map_or(
-            (config::MIRRORING_WIDTH, config::MIRRORING_HEIGHT),
-            |(w, h)| (i64::from(w), i64::from(h)),
-        );
-        let mut display = plist::Dictionary::from_iter([
-            (
-                "widthPixels".to_string(),
-                plist::Value::Integer(width.into()),
-            ),
-            (
-                "heightPixels".to_string(),
-                plist::Value::Integer(height.into()),
-            ),
-            (
-                "uuid".to_string(),
-                plist::Value::String(config::MIRRORING_UUID.into()),
-            ),
-            (
-                "maxFPS".to_string(),
-                plist::Value::Integer(conn.shared.display_fps.into()),
-            ),
-            (
-                "features".to_string(),
-                plist::Value::Integer(config::MIRRORING_FEATURES.into()),
-            ),
-        ]);
-        if conn.shared.display_size.is_some() {
-            display.insert("width".into(), plist::Value::Integer(width.into()));
-            display.insert("height".into(), plist::Value::Integer(height.into()));
-        }
-        dict.insert(
-            "displays".into(),
-            plist::Value::Array(vec![plist::Value::Dictionary(display)]),
-        );
+        let value = display::describe(conn.shared.display_size, conn.shared.display_fps);
+        dict.insert("displays".into(), plist::Value::Array(vec![value]));
     }
 
     #[cfg(feature = "video")]
