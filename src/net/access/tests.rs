@@ -41,6 +41,39 @@ fn connection(controller: &Controller) -> Session {
 }
 
 #[tokio::test]
+async fn consent_sees_the_actual_local_address_for_overlapping_networks() {
+    struct Addressed(SocketAddr, SocketAddr);
+    impl Policy for Addressed {
+        fn accepts(&self, _: SocketAddr, _: SocketAddr) -> bool {
+            true
+        }
+        fn approve(&self, _: SocketAddr) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+            panic!("the peer alone cannot choose a network")
+        }
+        fn approve_on(
+            &self,
+            local: SocketAddr,
+            peer: SocketAddr,
+        ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+            Box::pin(std::future::ready(local == self.0 && peer == self.1))
+        }
+        fn progress(&self, _: Stage, _: Option<u16>) {}
+        fn retired(&self) {}
+    }
+    let local = SocketAddr::from(([192, 168, 1, 3], 5000));
+    let alternate = SocketAddr::from(([192, 168, 1, 5], 5000));
+    let peer = SocketAddr::from(([192, 168, 1, 4], 51000));
+    let controller = Controller::new(Arc::new(Addressed(local, peer)), Profile::TransientMirror);
+    let mut first = controller.open(alternate, peer).unwrap();
+    let mut second = controller.open(local, peer).unwrap();
+    first.report("POST", "/fp-setup", 200);
+    second.report("POST", "/fp-setup", 200);
+    assert_eq!(first.allow("SETUP", "/", false).await, Err(403));
+    assert_eq!(second.allow("SETUP", "/", false).await, Ok(()));
+    assert_eq!(first.allow("SETUP", "/", false).await, Err(409));
+}
+
+#[tokio::test]
 async fn pin_failure_does_not_enable_the_transient_policy() {
     let policy = Arc::new(Consent::default());
     let controller = Controller::new(policy.clone(), Profile::Protected);

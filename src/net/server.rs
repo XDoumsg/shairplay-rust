@@ -16,6 +16,7 @@ const MAX_ENCRYPTED_BUFFER_LEN: usize = 1024 * 1024;
 
 #[cfg(test)]
 mod ingestion_tests;
+mod listeners;
 
 /// Ingestion constraints selected by the connection after request headers arrive.
 pub(crate) struct RequestBodyPolicy {
@@ -280,6 +281,16 @@ impl HttpServer {
 
     /// Start listening. Returns the actual port (may differ if auto-sensing).
     pub(crate) async fn start(&mut self, port: u16) -> Result<u16, NetworkError> {
+        self.start_listeners(port, false).await
+    }
+
+    /// Scoped publication requires a listener on every advertised address.
+    #[cfg(feature = "video")]
+    pub(crate) async fn start_managed(&mut self, port: u16) -> Result<u16, NetworkError> {
+        self.start_listeners(port, true).await
+    }
+
+    async fn start_listeners(&mut self, port: u16, require_all: bool) -> Result<u16, NetworkError> {
         if self.running {
             return Ok(self.port);
         }
@@ -294,6 +305,9 @@ impl HttpServer {
 
         // Determine bind addresses
         let addrs: Vec<IpAddr> = if self.bind_config.bind_addrs.is_empty() {
+            if require_all {
+                return Err(NetworkError::Bind(bind_port));
+            }
             // Default: all IPv4 + all IPv6
             vec![
                 IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -308,13 +322,14 @@ impl HttpServer {
         let actual_port = first.local_addr()?.port();
 
         // Bind remaining listeners on the same port (no auto-sensing)
-        let mut listeners = vec![first];
-        for &addr in &addrs[1..] {
-            match bind_listener(addr, actual_port, false).await {
-                Ok(l) => listeners.push(l),
-                Err(e) => tracing::warn!(%addr, "Failed to bind additional listener: {e}"),
-            }
-        }
+        let listeners = listeners::same_port(
+            first,
+            &addrs[1..],
+            actual_port,
+            require_all,
+            |addr, port| bind_listener(addr, port, false),
+        )
+        .await?;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         self.shutdown_tx = Some(shutdown_tx);

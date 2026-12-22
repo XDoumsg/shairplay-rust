@@ -1,5 +1,8 @@
 //! AirPlay server builder and lifecycle.
 
+#[cfg(feature = "video")]
+mod managed;
+
 use super::config::Ap1Advertisement;
 use super::connection::RaopShared;
 use super::types::*;
@@ -338,7 +341,8 @@ impl RaopServerBuilder {
     }
 
     /// Add scoped, per-connection desktop consent to the upstream player’s
-    /// transient screen-mirroring profile. Requires a dedicated private listener.
+    /// transient screen-mirroring profile. Requires explicit private IPv4
+    /// addresses, or a single IPv4 loopback address for local use.
     /// Never selected implicitly on a pairing failure.
     #[cfg(feature = "video")]
     pub fn transient_mirror_policy(mut self, policy: Arc<dyn crate::net::access::Policy>) -> Self {
@@ -367,10 +371,10 @@ impl RaopServerBuilder {
                 || self.password.is_some()
                 || self.mode != AirPlayMode::AirPlay2
                 || self.video_handler.is_none()
-                || !matches!(self.bind.bind_addrs.as_slice(), [std::net::IpAddr::V4(a)] if a.is_private() || a.is_loopback()))
+                || !managed::transient_targets(&self.bind.bind_addrs))
         {
             return Err(ServerError::InvalidConfiguration(
-                "transient mirroring requires one private address, video, a fresh identity and local consent",
+                "transient mirroring requires explicit private addresses, video, a fresh identity and local consent",
             ).into());
         }
         if self.max_clients == 0 {
@@ -515,29 +519,27 @@ impl RaopServer {
         RaopServerBuilder::new()
     }
 
-    /// Start an application-managed receiver on one explicit interface.
+    /// Start an application-managed receiver on the explicit addresses.
+    /// All listeners must share one port before the caller can publish it.
     /// The caller owns the scoped DNS-SD lease. No global mDNS or PTP sockets.
     #[cfg(feature = "video")]
     pub async fn start_managed(&mut self) -> Result<AirPlayServiceInfo, ShairplayError> {
-        if self.bind.bind_addrs.len() != 1
-            || self.bind.bind_addrs[0].is_unspecified()
-            || self.shared.access.is_none()
-            || self.shared.video_handler.is_none()
+        if self.shared.video_handler.is_none()
             || self.mode != AirPlayMode::AirPlay2
-            || (!self.bind.bind_addrs[0].is_loopback()
-                && self
-                    .shared
-                    .access
-                    .as_ref()
-                    .is_some_and(|policy| policy.profile == crate::net::access::Profile::Protected)
-                && self.shared.pin.as_ref().is_none_or(String::is_empty))
+            || !self.shared.access.as_ref().is_some_and(|policy| {
+                managed::allowed(
+                    policy.profile,
+                    &self.bind.bind_addrs,
+                    self.shared.pin.as_ref().is_some_and(|pin| !pin.is_empty()),
+                )
+            })
         {
             return Err(ServerError::InvalidConfiguration(
-                "managed mirror requires one address, admission policy, video and LAN pairing",
+                "managed mirror requires explicit addresses, admission policy, video and LAN pairing",
             )
             .into());
         }
-        self.httpd.start(self.bind.port).await?;
+        self.httpd.start_managed(self.bind.port).await?;
         let info = self.service_info();
         if let Some(policy) = &self.shared.access {
             policy.cache_records(&info);

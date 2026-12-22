@@ -51,6 +51,15 @@ pub trait Policy: Send + Sync {
     fn accepts(&self, local: SocketAddr, peer: SocketAddr) -> bool;
     /// Authorize the first media request of a single control connection.
     fn approve(&self, peer: SocketAddr) -> Pin<Box<dyn Future<Output = bool> + Send + '_>>;
+    /// Include the accepted socket's local endpoint when networks overlap.
+    /// Single-interface policies can keep using their existing approval path.
+    fn approve_on(
+        &self,
+        _local: SocketAddr,
+        peer: SocketAddr,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        self.approve(peer)
+    }
     /// Report a fixed stage and the reply code only.
     fn progress(&self, stage: Stage, status: Option<u16>);
     /// The owner has gone away. Revoke all previously issued output handles.
@@ -190,7 +199,7 @@ impl Session {
         }
         let permit = self.slot.clone().try_acquire_owned().map_err(|_| 409u16)?;
         if !self.policy.accepts(self.local, self.peer)
-            || !self.policy.approve(self.peer).await
+            || !self.policy.approve_on(self.local, self.peer).await
             || !self.policy.accepts(self.local, self.peer)
         {
             return Err(403);
