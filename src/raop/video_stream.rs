@@ -3,6 +3,9 @@
 //! Accepts a TCP connection, reads 128-byte headers + variable-length payloads,
 //! classifies packets, decrypts Payload types, and delivers to VideoSession.
 
+#[path = "video_stream/dedicated.rs"]
+mod dedicated;
+
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -77,10 +80,23 @@ pub(crate) async fn run(
     process(stream, cipher, session).await;
 }
 
-async fn process(
+pub(super) async fn process(
+    stream: TcpStream,
+    cipher: VideoCipher,
+    session: Box<dyn VideoSession>,
+) {
+    if session.dedicated_video_io() {
+        dedicated::receive(stream, cipher, session).await;
+    } else {
+        read_packets(stream, cipher, session, None).await;
+    }
+}
+
+async fn read_packets(
     mut stream: TcpStream,
     mut cipher: VideoCipher,
     mut session: Box<dyn VideoSession>,
+    owner: Option<&tokio::sync::watch::Sender<()>>,
 ) {
     let mut header = [0u8; VIDEO_HEADER_LEN];
 
@@ -115,6 +131,11 @@ async fn process(
             payload_len = metadata.payload_len,
             "Video packet"
         );
+        // An always-readable socket can otherwise drain several more packets
+        // in a single poll after its owner has cancelled the connection.
+        if owner.is_some_and(tokio::sync::watch::Sender::is_closed) {
+            return;
+        }
         session.on_video(VideoPacket {
             kind,
             timestamp: metadata.timestamp,

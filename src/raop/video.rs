@@ -42,6 +42,13 @@ pub trait VideoHandler: Send + Sync + 'static {
 ///
 /// Created by [`VideoHandler::video_init`]. Dropped when the stream ends.
 pub trait VideoSession: Send + Sync {
+    /// Opt into a private I/O thread for this video connection. The default
+    /// preserves the host runtime. A dedicated session must not rely on task
+    /// locals or services owned by the host executor inside its callbacks.
+    fn dedicated_video_io(&self) -> bool {
+        false
+    }
+
     /// Called for each decrypted video packet.
     fn on_video(&mut self, packet: VideoPacket);
 

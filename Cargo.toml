@@ -101,6 +101,8 @@ resample = ["dep:rubato"]
 ap2 = ["resample", "dep:chacha20poly1305", "dep:hkdf", "dep:num-bigint", "dep:uuid", "dep:symphonia", "dep:libc", "dep:windows-sys"]
 video = ["ap2", "fairplay"]
 hls = ["video"]
+# Closed, paired loopback sockets for downstream integration tests only.
+video-loopback-test = ["video"]
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["test-util"] }

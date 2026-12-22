@@ -29,6 +29,8 @@ pub(crate) mod rtp;
 mod rtsp;
 #[cfg(feature = "video")]
 pub mod video;
+#[cfg(feature = "video-loopback-test")]
+pub mod video_loopback;
 #[cfg(feature = "video")]
 pub(crate) mod video_stream;
 
