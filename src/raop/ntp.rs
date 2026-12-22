@@ -6,12 +6,13 @@
 /// Seconds between the NTP epoch (1900-01-01) and the UNIX epoch (1970-01-01).
 const NTP_UNIX_EPOCH_OFFSET_SECS: u64 = 0x83AA_7E80; // 2_208_988_800
 
-/// timing requests and sends periodic keepalives. Required for legacy AirPlay
+/// Handle timing requests and send periodic keepalives. Required for legacy AirPlay
 /// connections where the iPhone expects NTP sync before streaming audio.
 pub(crate) fn spawn_ntp_responder(
     task: &mut super::rtp::peer::SocketTask,
     tsock: tokio::net::UdpSocket,
     remote_timing: std::net::SocketAddr,
+    handler: std::sync::Arc<dyn super::AudioHandler>,
 ) {
     task.spawn(async move {
         let mut buf = [0u8; 128];
@@ -46,6 +47,9 @@ pub(crate) fn spawn_ntp_responder(
             }
         }
 
+        // Initial handshake packets are intentionally not measured: replies
+        // may have been queued during the 100 ms startup sleeps above.
+        let mut outstanding: Option<([u8; 8], std::time::Instant)> = None;
         loop {
             let timeout = tokio::time::sleep(std::time::Duration::from_secs(3));
             tokio::select! {
@@ -63,6 +67,14 @@ pub(crate) fn spawn_ntp_responder(
                             put_ntp(&mut resp, 24, s, f);
                             let _ = tsock.send_to(&resp, addr).await;
                         }
+                        Ok((32, addr)) if addr == remote_timing && buf[0]==0x80 && buf[1] & 0x7f == 0x53 => {
+                            if let Some((origin, sent))=outstanding && buf[8..16]==origin {
+                                outstanding=None;
+                                if let Some(elapsed)=round_trip(sent.elapsed(), &buf[16..32]) {
+                                    handler.on_timing_rtt(sent,elapsed);
+                                }
+                            }
+                        }
                         Ok(_) => {}
                         Err(_) => break,
                     }
@@ -76,10 +88,54 @@ pub(crate) fn spawn_ntp_responder(
                         req[3] = 0x07;
                         let (s, f) = ntp_now();
                         put_ntp(&mut req, 24, s, f);
-                        let _ = tsock.send_to(&req, remote_timing).await;
+                        let sent=std::time::Instant::now();
+                        if tsock.send_to(&req,remote_timing).await.is_ok() {
+                            let mut origin=[0;8];
+                            origin.copy_from_slice(&req[24..32]);
+                            outstanding=Some((origin,sent));
+                        }
                     }
                 }
             }
         }
     });
+}
+
+fn round_trip(local: std::time::Duration, stamps: &[u8]) -> Option<std::time::Duration> {
+    use std::time::Duration;
+    let receive = u64::from_be_bytes(stamps.get(..8)?.try_into().ok()?);
+    let transmit = u64::from_be_bytes(stamps.get(8..16)?.try_into().ok()?);
+    if receive == 0 || transmit == 0 || local > Duration::from_secs(1) {
+        return None;
+    }
+    let remote_ns = (u128::from(transmit.wrapping_sub(receive)) * 1_000_000_000) >> 32;
+    local.checked_sub(Duration::from_nanos(u64::try_from(remote_ns).ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::round_trip;
+    use std::time::Duration;
+
+    #[test]
+    fn excludes_peer_work_and_rejects_stale_or_reversed_stamps() {
+        let stamps = |a: u64, b: u64| [a.to_be_bytes(), b.to_be_bytes()].concat();
+        let rtt = Duration::from_millis(20);
+        let receive = 2u64 << 32;
+        let send = receive + (1 << 25);
+        assert_eq!(
+            round_trip(rtt, &stamps(receive, send)),
+            Some(Duration::from_nanos(12_187_500))
+        );
+        assert_eq!(round_trip(rtt, &stamps(send, receive)), None);
+        assert_eq!(round_trip(rtt, &stamps(0, 0)), None);
+        assert_eq!(
+            round_trip(Duration::from_secs(2), &stamps(receive, send)),
+            None
+        );
+        assert_eq!(
+            round_trip(Duration::from_millis(1), &stamps(receive, send)),
+            None
+        );
+    }
 }

@@ -622,6 +622,7 @@ fn setup_initial(conn: &mut RaopConnection, dict: &plist::Dictionary) -> Option<
                     &mut conn.media_tasks.timing,
                     tsock,
                     remote_timing,
+                    conn.shared.handler.clone(),
                 );
                 Some(local_port)
             })

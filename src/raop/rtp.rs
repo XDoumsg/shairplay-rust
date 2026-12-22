@@ -238,7 +238,12 @@ impl RaopRtp {
             let remote_sockaddr = self.remote_socket;
             let mut timing_addr = remote_sockaddr;
             timing_addr.set_port(timing_rport);
-            super::ntp::spawn_ntp_responder(&mut self.timing_task, tsock, timing_addr);
+            super::ntp::spawn_ntp_responder(
+                &mut self.timing_task,
+                tsock,
+                timing_addr,
+                self.handler.clone(),
+            );
 
             let format = self.format;
             let mut session = self.handler.audio_init(AudioFormat {

@@ -104,6 +104,10 @@ pub struct AudioFormat {
 /// A new [`AudioSession`] is created for each audio stream via
 /// [`audio_init`](AudioHandler::audio_init). The session only receives PCM samples.
 pub trait AudioHandler: Send + Sync + 'static {
+    /// Round trip of a matched timing exchange, excluding remote processing.
+    /// This is neither a one-way measurement nor a wall-clock calibration.
+    fn on_timing_rtt(&self, _sent: std::time::Instant, _elapsed: std::time::Duration) {}
+
     /// Open a decoder for one negotiated screen audio track. Returning
     /// None rejects that profile instead of treating the data as ALAC.
     #[cfg(feature = "video")]
