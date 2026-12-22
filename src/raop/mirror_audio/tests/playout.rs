@@ -30,10 +30,13 @@ impl Rig {
 
     fn drain(&mut self, event: Event<'_>) {
         let out = &mut self.out;
-        assert!(self.playout.drain(event, &mut self.buf, |pcm| {
-            assert_eq!(pcm.len(), 960);
-            out.push(pcm[0]);
-        }));
+        assert!(
+            self.playout
+                .drain(event, &mut self.buf, Instant::now(), |pcm, _| {
+                    assert_eq!(pcm.len(), 960);
+                    out.push(pcm[0]);
+                })
+        );
     }
 
     fn gap(&mut self) {
@@ -130,7 +133,9 @@ async fn stop_or_flush_after_selection_still_blocks_delivery() {
         }
         assert!(
             !r.playout
-                .drain(event, &mut r.buf, |_| panic!("stale audio"))
+                .drain(event, &mut r.buf, Instant::now(), |_, _| panic!(
+                    "stale audio"
+                ))
         );
     }
 }
@@ -141,14 +146,52 @@ async fn classic_pcm_keeps_window_wait_and_queue_only_repairs() {
     let mut playout = Playout::new(shutdown, None, false);
     let mut buf = RaopBuffer::new_unencrypted("96 L16/44100/1", "").unwrap();
     let mut out = Vec::new();
-    let mut emit = |pcm: &[f32]| out.push(pcm[0]);
-    assert!(playout.drain(Event::Data(&packet(1, &[16, 0])), &mut buf, &mut emit));
-    assert!(playout.drain(Event::Data(&packet(3, &[48, 0])), &mut buf, &mut emit));
+    let mut emit = |pcm: &[f32], _| out.push(pcm[0]);
+    assert!(playout.drain(
+        Event::Data(&packet(1, &[16, 0])),
+        &mut buf,
+        Instant::now(),
+        &mut emit
+    ));
+    assert!(playout.drain(
+        Event::Data(&packet(3, &[48, 0])),
+        &mut buf,
+        Instant::now(),
+        &mut emit
+    ));
     advance(Duration::from_millis(100)).await;
     assert_eq!(buf.mirror_deadline(), None);
     assert!(buf.dequeue(false).is_none());
-    assert!(!playout.drain(Event::Repair(&packet(2, &[32, 0])), &mut buf, &mut emit));
+    assert!(!playout.drain(
+        Event::Repair(&packet(2, &[32, 0])),
+        &mut buf,
+        Instant::now(),
+        &mut emit
+    ));
     assert_eq!(out, [0.125]);
     assert_eq!(buf.dequeue(false).unwrap(), &[0.25]);
     assert_eq!(buf.dequeue(false).unwrap(), &[0.375]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_and_repaired_units_retain_their_individual_clocks() {
+    let mut r = Rig::new(false);
+    r.gap();
+    advance(Duration::from_millis(15)).await;
+    let mut ages = Vec::new();
+    assert!(r.playout.drain(
+        Event::Repair(&packet(12, &[2])),
+        &mut r.buf,
+        Instant::now(),
+        |_, time| {
+            let stamp = time.unwrap();
+            ages.push(
+                stamp
+                    .decode_start
+                    .duration_since(stamp.received)
+                    .as_millis(),
+            );
+        }
+    ));
+    assert_eq!(ages, [0, 15]);
 }

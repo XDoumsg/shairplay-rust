@@ -369,6 +369,14 @@ impl RaopBuffer {
     /// If the sequence number is far ahead of the current window, the buffer is
     /// flushed to avoid stalling on lost packets.
     pub fn queue(&mut self, data: &[u8], use_seqnum: bool) -> i32 {
+        self.queue_at(data, use_seqnum, tokio::time::Instant::now())
+    }
+    pub(super) fn queue_at(
+        &mut self,
+        data: &[u8],
+        use_seqnum: bool,
+        _at: tokio::time::Instant,
+    ) -> i32 {
         let datalen = data.len();
         if !(12..=RAOP_PACKET_LEN).contains(&datalen) {
             return -1;
@@ -386,7 +394,7 @@ impl RaopBuffer {
             if datalen == 12 {
                 return self.queue_header(seqnum, data);
             }
-            gaps::Arrival::Payload(tokio::time::Instant::now())
+            gaps::Arrival::Payload(_at)
         } else {
             gaps::Arrival::None
         };
@@ -519,17 +527,27 @@ impl RaopBuffer {
     /// is full), substitutes silence for the missing frame. UDP mirror AAC
     /// also substitutes silence when the missing packet's deadline expires.
     pub fn dequeue(&mut self, no_resend: bool) -> Option<&[f32]> {
+        self.dequeue_timed(no_resend).map(|(pcm, _)| pcm)
+    }
+
+    pub(super) fn dequeue_timed(
+        &mut self,
+        no_resend: bool,
+    ) -> Option<(&[f32], Option<super::AudioArrival>)> {
         loop {
-            let (idx, len) = self.take_next(no_resend)?;
+            let (idx, len, arrival) = self.take_next(no_resend)?;
             if len != 0 {
-                return Some(&self.entries[idx].audio_buffer[..len]);
+                return Some((&self.entries[idx].audio_buffer[..len], arrival));
             }
             // A rejected unit or a confirmed empty header consumes a sequence
             // number without producing a PCM callback.
         }
     }
 
-    fn take_next(&mut self, no_resend: bool) -> Option<(usize, usize)> {
+    fn take_next(
+        &mut self,
+        no_resend: bool,
+    ) -> Option<(usize, usize, Option<super::AudioArrival>)> {
         let buflen = seqnum_cmp(self.last_seqnum, self.first_seqnum) as i32 + 1;
         if self.is_empty || buflen <= 0 {
             return None;
@@ -541,7 +559,7 @@ impl RaopBuffer {
             // A newer payload has advanced last_seqnum past this placeholder.
             self.entries[idx].arrival = gaps::Arrival::None;
             self.first_seqnum = self.first_seqnum.wrapping_add(1);
-            return Some((idx, 0));
+            return Some((idx, 0, None));
         }
 
         // Wait for retransmit unless buffer is full or retransmits are disabled.
@@ -564,9 +582,17 @@ impl RaopBuffer {
             let entry = &mut self.entries[idx];
             if entry.available {
                 entry.available = false;
+                let arrival = match entry.arrival {
+                    gaps::Arrival::Payload(at) => Some(super::AudioArrival {
+                        received: at.into_std(),
+                        decode_start: tokio::time::Instant::now().into_std(),
+                        rtp: entry.timestamp,
+                    }),
+                    _ => None,
+                };
                 entry.arrival = gaps::Arrival::None;
                 let ok = track.decode(&mut entry.unit, &mut entry.audio_buffer);
-                return Some((idx, if ok { self.frame_capacity } else { 0 }));
+                return Some((idx, if ok { self.frame_capacity } else { 0 }, arrival));
             }
             track.reset();
         }
@@ -580,7 +606,7 @@ impl RaopBuffer {
         self.entries[idx].available = false;
         let len = self.entries[idx].audio_buffer_len;
         self.entries[idx].audio_buffer_len = 0;
-        Some((idx, len))
+        Some((idx, len, None))
     }
 
     /// Flush the buffer, discarding all queued frames.

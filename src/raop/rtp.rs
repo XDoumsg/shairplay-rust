@@ -301,17 +301,28 @@ impl RaopRtp {
                             result = csock.recv_from(&mut ctrl_packet) => {
                                 if let Ok((len, source)) = result
                                     && same_host(remote_sockaddr, source)
-                                    && len >= 12 && (ctrl_packet[1] & !0x80) == CTRL_PAYLOAD_TYPE {
-                                    return Event::Repair(&ctrl_packet[RETRANSMIT_HEADER_LEN..len]);
+                                    && len >= 12 {
+                                    if ctrl_packet[1] & !0x80 == CTRL_PAYLOAD_TYPE {
+                                        return Event::Repair(&ctrl_packet[RETRANSMIT_HEADER_LEN..len]);
+                                    }
+                                    if matches!(ctrl_packet[0],0x80|0x90) && ctrl_packet[1] & 0x7f == 0x54
+                                        && let Some(sync) = ctrl_packet[..len].first_chunk::<20>() {
+                                        return Event::Sync(sync);
+                                    }
                                 }
                             }
                         }
                         Event::Ignore
                     };
                     let event = playout.next(incoming).await;
+                    let arrival = tokio::time::Instant::now();
                     match event {
                         Event::Stop => break,
                         Event::Ignore => continue,
+                        Event::Sync(header) => {
+                            session.audio_sync(header);
+                            continue;
+                        }
                         Event::Flush(seq) => {
                             buffer.lock().await.flush(seq);
                             #[cfg(feature = "resample")]
@@ -324,13 +335,17 @@ impl RaopRtp {
                         _ => {}
                     }
                     let mut buf = buffer.lock().await;
-                    if !playout.drain(event, &mut buf, |samples| {
+                    if !playout.drain(event, &mut buf, arrival, |samples, timing| {
                         #[cfg(feature = "resample")]
                         if let Some(rs) = &mut resampler {
                             session.audio_process(&rs.process(samples));
                             return;
                         }
-                        session.audio_process(samples);
+                        if let Some(timing) = timing {
+                            session.audio_process_timed(samples, timing);
+                        } else {
+                            session.audio_process(samples);
+                        }
                     }) {
                         continue;
                     }

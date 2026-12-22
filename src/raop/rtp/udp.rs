@@ -13,6 +13,7 @@ pub(in crate::raop) enum Event<'a> {
     Data(&'a [u8]),
     Repair(&'a [u8]),
     Timeout,
+    Sync(&'a [u8; 20]),
 }
 
 pub(in crate::raop) struct Playout {
@@ -84,26 +85,27 @@ impl Playout {
         &mut self,
         event: Event<'_>,
         buffer: &mut RaopBuffer,
-        mut emit: impl FnMut(&[f32]),
+        arrival: Instant,
+        mut emit: impl FnMut(&[f32], Option<crate::raop::AudioArrival>),
     ) -> bool {
         if self.interrupted() {
             return false;
         }
         match event {
             Event::Repair(data) | Event::Data(data) => {
-                buffer.queue(data, true);
+                buffer.queue_at(data, true, arrival);
                 if matches!(event, Event::Repair(_)) && self.mirror_flush.is_none() {
                     return false;
                 }
             }
             Event::Timeout => {}
-            Event::Stop | Event::Flush(_) | Event::Ignore => return false,
+            Event::Stop | Event::Flush(_) | Event::Ignore | Event::Sync(_) => return false,
         }
-        while let Some(samples) = buffer.dequeue(self.no_resend) {
+        while let Some((samples, timing)) = buffer.dequeue_timed(self.no_resend) {
             if self.interrupted() {
                 return false;
             }
-            emit(samples);
+            emit(samples, timing);
         }
         #[cfg(feature = "video")]
         if self.mirror_flush.is_some() && !self.no_resend {

@@ -220,10 +220,22 @@ impl PairingStore for MemoryPairingStore {
     }
 }
 
+/// Timing of a real mirror AAC packet, before local device buffering.
+/// The RTP counter is in source samples and wraps at 32 bits.
+#[derive(Clone, Copy, Debug)]
+pub struct AudioArrival {
+    /// Local monotonic UDP receive time.
+    pub received: std::time::Instant,
+    /// Entry into the decoder after any ordered wait.
+    pub decode_start: std::time::Instant,
+    /// The first source sample in this access unit.
+    pub rtp: u32,
+}
+
 /// Per-connection audio session — hot path only.
 ///
 /// Created by [`AudioHandler::audio_init`]. Dropped when the client disconnects.
-/// Only receives decoded PCM samples and flush events. All metadata, volume,
+/// Receives decoded PCM, timing and flush events. All metadata, volume,
 /// and artwork events go to [`AudioHandler`] instead.
 pub trait AudioSession: Send + Sync {
     /// Selected AAC format and cumulative counts for this session only.
@@ -240,6 +252,12 @@ pub trait AudioSession: Send + Sync {
 
     /// Receive decoded f32 interleaved PCM audio samples.
     fn audio_process(&mut self, samples: &[f32]);
+    /// Optional timed delivery. Existing handlers continue receiving PCM.
+    fn audio_process_timed(&mut self, samples: &[f32], _arrival: AudioArrival) {
+        self.audio_process(samples);
+    }
+    /// Validated 20-byte synchronization header for the active UDP peer.
+    fn audio_sync(&mut self, _header: &[u8; 20]) {}
     /// Flush the audio buffer (e.g. on seek).
     fn audio_flush(&mut self) {}
 }
