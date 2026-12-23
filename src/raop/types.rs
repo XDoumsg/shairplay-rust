@@ -108,6 +108,19 @@ pub trait AudioHandler: Send + Sync + 'static {
     /// This is neither a one-way measurement nor a wall-clock calibration.
     fn on_timing_rtt(&self, _sent: std::time::Instant, _elapsed: std::time::Duration) {}
 
+    /// A matched reply. `peer_receive` is the sender's NTP receive timestamp
+    /// (Q32.32). Compare intervals, not absolute timestamps. With symmetric
+    /// travel its local instant is approximately `sent + round_trip / 2`.
+    /// Existing handlers keep receiving their single RTT notification.
+    fn on_timing_exchange(
+        &self,
+        sent: std::time::Instant,
+        round_trip: std::time::Duration,
+        _peer_receive: u64,
+    ) {
+        self.on_timing_rtt(sent, round_trip);
+    }
+
     /// Open a decoder for one negotiated screen audio track. Returning
     /// None rejects that profile instead of treating the data as ALAC.
     #[cfg(feature = "video")]

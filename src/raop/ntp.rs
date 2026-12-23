@@ -70,8 +70,8 @@ pub(crate) fn spawn_ntp_responder(
                         Ok((32, addr)) if addr == remote_timing && buf[0]==0x80 && buf[1] & 0x7f == 0x53 => {
                             if let Some((origin, sent))=outstanding && buf[8..16]==origin {
                                 outstanding=None;
-                                if let Some(elapsed)=round_trip(sent.elapsed(), &buf[16..32]) {
-                                    handler.on_timing_rtt(sent,elapsed);
+                                if let Some((elapsed, receive))=exchange(sent.elapsed(), &buf[16..32]) {
+                                    handler.on_timing_exchange(sent, elapsed, receive);
                                 }
                             }
                         }
@@ -101,7 +101,7 @@ pub(crate) fn spawn_ntp_responder(
     });
 }
 
-fn round_trip(local: std::time::Duration, stamps: &[u8]) -> Option<std::time::Duration> {
+fn exchange(local: std::time::Duration, stamps: &[u8]) -> Option<(std::time::Duration, u64)> {
     use std::time::Duration;
     let receive = u64::from_be_bytes(stamps.get(..8)?.try_into().ok()?);
     let transmit = u64::from_be_bytes(stamps.get(8..16)?.try_into().ok()?);
@@ -109,13 +109,33 @@ fn round_trip(local: std::time::Duration, stamps: &[u8]) -> Option<std::time::Du
         return None;
     }
     let remote_ns = (u128::from(transmit.wrapping_sub(receive)) * 1_000_000_000) >> 32;
-    local.checked_sub(Duration::from_nanos(u64::try_from(remote_ns).ok()?))
+    let rtt = local.checked_sub(Duration::from_nanos(u64::try_from(remote_ns).ok()?))?;
+    Some((rtt, receive))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::round_trip;
+    use super::exchange;
     use std::time::Duration;
+
+    fn round_trip(local: Duration, stamps: &[u8]) -> Option<Duration> {
+        exchange(local, stamps).map(|(rtt, _)| rtt)
+    }
+
+    #[test]
+    fn peer_reference_is_receive_time_even_when_processing_crosses_an_era() {
+        let receive = u64::MAX - (1 << 23) + 1;
+        let transmit = 1 << 23;
+        let mut data = [0; 16];
+        data[..8].copy_from_slice(&receive.to_be_bytes());
+        data[8..].copy_from_slice(&u64::to_be_bytes(transmit));
+        let local = Duration::from_nanos(3_906_250) + Duration::from_millis(8);
+        assert_eq!(
+            exchange(local, &data),
+            Some((Duration::from_millis(8), receive))
+        );
+        assert!(exchange(local, &data[..15]).is_none());
+    }
 
     #[test]
     fn excludes_peer_work_and_rejects_stale_or_reversed_stamps() {
