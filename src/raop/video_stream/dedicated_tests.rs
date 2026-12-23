@@ -8,6 +8,7 @@ const LIMIT: Duration = Duration::from_secs(3);
 struct Track {
     events: mpsc::UnboundedSender<u64>,
     gate: Option<std::sync::mpsc::Receiver<()>>,
+    started: bool,
 }
 
 struct Session(std::sync::Mutex<Track>);
@@ -15,8 +16,18 @@ impl VideoSession for Session {
     fn dedicated_video_io(&self) -> bool {
         true
     }
+    fn before_video_read(&mut self, socket: &TcpStream, header_len: usize) {
+        assert_eq!(std::thread::current().name(), Some("mirror-video-io"));
+        assert!(socket.local_addr().unwrap().ip().is_loopback());
+        assert_eq!(header_len, 128);
+        assert!(!std::mem::replace(
+            &mut self.0.get_mut().unwrap().started,
+            true
+        ));
+    }
     fn on_video(&mut self, packet: VideoPacket) {
         let track = self.0.get_mut().unwrap();
+        assert!(std::mem::take(&mut track.started));
         track.events.send(packet.timestamp).unwrap();
         if let Some(gate) = track.gate.take() {
             gate.recv_timeout(LIMIT).unwrap();
@@ -43,7 +54,11 @@ async fn start(
     let worker = tokio::spawn(super::super::process(
         reader,
         VideoCipher::new(&[0; 16], &[0; 16]),
-        Box::new(Session(std::sync::Mutex::new(Track { events, gate }))),
+        Box::new(Session(std::sync::Mutex::new(Track {
+            events,
+            gate,
+            started: false,
+        }))),
     ));
     (writer, observed, worker)
 }

@@ -101,6 +101,12 @@ async fn read_packets(
     let mut header = [0u8; VIDEO_HEADER_LEN];
 
     loop {
+        if let Some(reader) = owner {
+            if reader.is_closed() {
+                return;
+            }
+            session.before_video_read(&stream, VIDEO_HEADER_LEN);
+        }
         if !read_with_timeout(&mut stream, &mut header, "header").await {
             break;
         }

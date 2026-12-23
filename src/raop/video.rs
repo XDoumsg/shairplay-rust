@@ -49,6 +49,13 @@ pub trait VideoSession: Send + Sync {
         false
     }
 
+    /// Called on the dedicated reader just before each packet header read,
+    /// including the final attempt at EOF. Useful for setting per-connection
+    /// transport options once or sampling the number of queued bytes.
+    /// The socket is owned by the reader. Do not perform I/O, register
+    /// readiness, change blocking mode, or retain the socket here.
+    fn before_video_read(&mut self, _socket: &tokio::net::TcpStream, _header_len: usize) {}
+
     /// Called for each decrypted video packet.
     fn on_video(&mut self, packet: VideoPacket);
 
