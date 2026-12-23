@@ -45,6 +45,8 @@ pub(crate) struct RaopShared {
     pub(crate) display_size: Option<(u32, u32)>,
     #[cfg(feature = "video")]
     pub(crate) display_fps: i64,
+    #[cfg(feature = "video")]
+    pub(crate) display_refresh_hz: Option<u8>,
     /// Shared video encryption keys — set by audio SETUP, read by video SETUP.
     #[cfg(feature = "video")]
     pub(crate) video_ekey: Arc<std::sync::RwLock<Option<[u8; 16]>>>,

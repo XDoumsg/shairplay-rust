@@ -252,7 +252,11 @@ pub(crate) fn handle_info(
     // Video: advertise a display so the iPhone offers screen mirroring
     #[cfg(feature = "video")]
     if conn.shared.video_handler.is_some() {
-        let value = display::describe(conn.shared.display_size, conn.shared.display_fps);
+        let value = display::describe(
+            conn.shared.display_size,
+            conn.shared.display_fps,
+            conn.shared.display_refresh_hz,
+        );
         dict.insert("displays".into(), plist::Value::Array(vec![value]));
     }
 

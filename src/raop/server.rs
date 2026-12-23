@@ -94,6 +94,8 @@ pub struct RaopServerBuilder {
     display_size: Option<(u32, u32)>,
     #[cfg(feature = "video")]
     display_fps: Option<u8>,
+    #[cfg(feature = "video")]
+    display_refresh_hz: Option<u8>,
     #[cfg(feature = "hls")]
     hls_handler: Option<Arc<dyn crate::raop::hls::HlsHandler>>,
 }
@@ -136,6 +138,8 @@ impl RaopServerBuilder {
             display_size: None,
             #[cfg(feature = "video")]
             display_fps: None,
+            #[cfg(feature = "video")]
+            display_refresh_hz: None,
             #[cfg(feature = "hls")]
             hls_handler: None,
         }
@@ -317,10 +321,18 @@ impl RaopServerBuilder {
     }
 
     /// Advertise a maximum screen frame rate to new senders via `/info`.
-    /// Accepts 30, 60 or 120. The source chooses the actual cadence.
+    /// Accepts 30, 60, 90 or 120. The source chooses the actual cadence.
     #[cfg(feature = "video")]
     pub fn display_fps(mut self, fps: u8) -> Self {
         self.display_fps = Some(fps);
+        self
+    }
+
+    /// Override the virtual display refresh interval independently of maxFPS.
+    /// When omitted, configured displays follow the requested frame rate.
+    #[cfg(feature = "video")]
+    pub fn display_refresh_hz(mut self, hz: u8) -> Self {
+        self.display_refresh_hz = Some(hz);
         self
     }
 
@@ -356,8 +368,14 @@ impl RaopServerBuilder {
     /// Build the server with the given audio handler.
     pub fn build(self, handler: Arc<dyn AudioHandler>) -> Result<RaopServer, ShairplayError> {
         #[cfg(feature = "video")]
-        if !matches!(self.display_fps, None | Some(30 | 60 | 120)) {
+        if !matches!(self.display_fps, None | Some(30 | 60 | 90 | 120)) {
             return Err(ServerError::InvalidConfiguration("unsupported display frame rate").into());
+        }
+        #[cfg(feature = "video")]
+        if !matches!(self.display_refresh_hz, None | Some(30 | 60 | 90 | 120)) {
+            return Err(
+                ServerError::InvalidConfiguration("unsupported display refresh rate").into(),
+            );
         }
         #[cfg(feature = "diagnostic-headers")]
         self.header_diagnostics.validate()?;
@@ -455,6 +473,8 @@ impl RaopServerBuilder {
             video_handler: self.video_handler,
             #[cfg(feature = "video")]
             display_size: self.display_size,
+            #[cfg(feature = "video")]
+            display_refresh_hz: self.display_refresh_hz,
             #[cfg(feature = "video")]
             display_fps: self
                 .display_fps
