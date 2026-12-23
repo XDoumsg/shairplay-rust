@@ -56,6 +56,11 @@ pub trait VideoSession: Send + Sync {
     /// readiness, change blocking mode, or retain the socket here.
     fn before_video_read(&mut self, _socket: &tokio::net::TcpStream, _header_len: usize) {}
 
+    /// On a dedicated reader, monotonic times at which the full header and
+    /// body became available to the reader. Called once immediately before
+    /// on_video for each delivered packet. Neither time is a kernel timestamp.
+    fn video_read_complete(&mut self, _header: std::time::Instant, _body: std::time::Instant) {}
+
     /// Called for each decrypted video packet.
     fn on_video(&mut self, packet: VideoPacket);
 

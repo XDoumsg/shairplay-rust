@@ -9,6 +9,7 @@ struct Track {
     events: mpsc::UnboundedSender<u64>,
     gate: Option<std::sync::mpsc::Receiver<()>>,
     started: bool,
+    complete: bool,
 }
 
 struct Session(std::sync::Mutex<Track>);
@@ -25,8 +26,15 @@ impl VideoSession for Session {
             true
         ));
     }
+    fn video_read_complete(&mut self, header: std::time::Instant, body: std::time::Instant) {
+        let track = self.0.get_mut().unwrap();
+        assert!(track.started && !track.complete);
+        assert!(header <= body && body <= std::time::Instant::now());
+        track.complete = true;
+    }
     fn on_video(&mut self, packet: VideoPacket) {
         let track = self.0.get_mut().unwrap();
+        assert!(std::mem::take(&mut track.complete));
         assert!(std::mem::take(&mut track.started));
         track.events.send(packet.timestamp).unwrap();
         if let Some(gate) = track.gate.take() {
@@ -58,6 +66,7 @@ async fn start(
             events,
             gate,
             started: false,
+            complete: false,
         }))),
     ));
     (writer, observed, worker)

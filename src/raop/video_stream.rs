@@ -110,6 +110,7 @@ async fn read_packets(
         if !read_with_timeout(&mut stream, &mut header, "header").await {
             break;
         }
+        let header_ready = owner.map(|_| std::time::Instant::now());
         let metadata = parse_header(&header);
         if metadata.payload_len == 0 {
             continue;
@@ -126,6 +127,7 @@ async fn read_packets(
         if !read_with_timeout(&mut stream, &mut payload, "payload").await {
             break;
         }
+        let times = header_ready.map(|at| (at, std::time::Instant::now()));
         let kind = classify_packet(metadata.packet_type, &payload);
         if matches!(kind, PacketKind::Payload) {
             cipher.decrypt(&mut payload);
@@ -141,6 +143,9 @@ async fn read_packets(
         // in a single poll after its owner has cancelled the connection.
         if owner.is_some_and(tokio::sync::watch::Sender::is_closed) {
             return;
+        }
+        if let Some((header, body)) = times {
+            session.video_read_complete(header, body);
         }
         session.on_video(VideoPacket {
             kind,
