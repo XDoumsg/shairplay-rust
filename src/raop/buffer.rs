@@ -34,9 +34,10 @@ struct AesSession {
     iv: [u8; RAOP_AESIV_LEN],
 }
 
-/// Raw-PCM (`L16`) stream configuration, parsed from the SDP `rtpmap` attribute.
+/// Classic SDP L16 is big-endian. Screen PCM uses little-endian samples.
 #[derive(Debug, Clone)]
 pub(crate) struct PcmConfig {
+    little_endian: bool,
     /// Number of audio channels.
     pub(crate) num_channels: u8,
     /// Sample rate in Hz.
@@ -63,7 +64,7 @@ enum Codec {
         config: AlacConfig,
         decoder: AlacDecoder,
     },
-    /// Raw linear PCM (`L16`): big-endian interleaved S16, no compression.
+    /// Raw interleaved S16.
     Pcm { config: PcmConfig },
 }
 
@@ -154,6 +155,7 @@ fn parse_l16(encoding: &str) -> Option<PcmConfig> {
         return None;
     }
     Some(PcmConfig {
+        little_endian: false,
         num_channels,
         sample_rate,
     })
@@ -237,12 +239,32 @@ impl RaopBuffer {
                 Self::build(&rtpmap, fmtp.as_deref().unwrap_or_default(), aes)
             }
             #[cfg(feature = "video")]
+            RtpInput::ScreenPcm { rate, frames } => {
+                let config = PcmConfig {
+                    num_channels: 2,
+                    sample_rate: rate,
+                    little_endian: true,
+                };
+                let samples = frames as usize * 2;
+                Some(Self::allocate(Codec::Pcm { config }, samples, samples, aes))
+            }
+            #[cfg(feature = "video")]
             RtpInput::Aac { codec, rate } => {
                 let decoder = _handler.mirror_decoder(codec, rate)?;
                 let samples = codec.frames() as usize * 2;
                 let track = super::mirror_audio::Track::new(codec, rate, decoder);
                 Some(Self::allocate(Codec::Mirror(track), samples, samples, aes))
             }
+        }
+    }
+
+    #[cfg(feature = "video")]
+    pub(super) fn input_codec(&self) -> super::ScreenAudioCodec {
+        use super::ScreenAudioCodec;
+        match &self.codec {
+            Codec::Pcm { .. } => ScreenAudioCodec::Pcm,
+            Codec::Alac { .. } => ScreenAudioCodec::Alac,
+            Codec::Mirror(track) => ScreenAudioCodec::Aac(track.codec),
         }
     }
 
@@ -476,16 +498,24 @@ impl RaopBuffer {
                 n
             }
             Codec::Pcm { config } => {
-                // Raw L16: big-endian (network order) interleaved S16 → f32.
+                // Never silently truncate a block that exceeds the negotiated frame limit.
                 let frame_width = usize::from(config.num_channels) * size_of::<i16>();
-                if packet_buf.is_empty() || !packet_buf.len().is_multiple_of(frame_width) {
+                if packet_buf.is_empty()
+                    || packet_buf.len() > capacity * 2
+                    || !packet_buf.len().is_multiple_of(frame_width)
+                {
                     return -1;
                 }
                 let out = &mut self.entries[idx].audio_buffer;
                 let mut n = 0;
                 for (chunk, out_sample) in packet_buf.as_chunks::<2>().0.iter().zip(out.iter_mut())
                 {
-                    *out_sample = i16::from_be_bytes(*chunk) as f32 / 32768.0;
+                    let sample = if config.little_endian {
+                        i16::from_le_bytes(*chunk)
+                    } else {
+                        i16::from_be_bytes(*chunk)
+                    };
+                    *out_sample = f32::from(sample) / 32768.0;
                     n += 1;
                 }
                 if n == 0 {

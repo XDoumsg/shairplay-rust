@@ -16,6 +16,9 @@ use std::sync::Arc;
 
 /// Shared state passed to each connection.
 pub(crate) struct RaopShared {
+    /// One capability mask for both TXT records, /info and updateInfo.
+    #[cfg(feature = "ap2")]
+    pub(crate) features: u64,
     pub(crate) access: Option<crate::net::access::Controller>,
     pub(crate) rsakey: Arc<RsaKey>,
     pub(crate) pairing: Arc<Pairing>,
@@ -47,6 +50,8 @@ pub(crate) struct RaopShared {
     pub(crate) display_fps: i64,
     #[cfg(feature = "video")]
     pub(crate) display_refresh_hz: Option<u8>,
+    #[cfg(feature = "video")]
+    pub(crate) screen_audio: Option<super::ScreenAudioCodec>,
     /// Shared video encryption keys — set by audio SETUP, read by video SETUP.
     #[cfg(feature = "video")]
     pub(crate) video_ekey: Arc<std::sync::RwLock<Option<[u8; 16]>>>,
@@ -92,7 +97,7 @@ fn socket_ip_bytes(address: SocketAddr) -> Vec<u8> {
     }
 }
 
-fn new_raop_connection(
+pub(super) fn new_raop_connection(
     shared: Arc<RaopShared>,
     local: SocketAddr,
     remote: SocketAddr,

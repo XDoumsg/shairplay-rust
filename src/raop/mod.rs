@@ -10,7 +10,7 @@ pub mod buffer;
 #[cfg(feature = "video")]
 mod mirror_audio;
 #[cfg(feature = "video")]
-pub use mirror_audio::{MirrorCodec, MirrorDecoder};
+pub use mirror_audio::{MirrorCodec, MirrorDecoder, ScreenAudioCodec};
 #[cfg(feature = "ap2")]
 pub mod buffered_audio;
 #[cfg(feature = "ap2")]

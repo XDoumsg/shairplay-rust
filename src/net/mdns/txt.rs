@@ -48,7 +48,7 @@ mod tests {
     #[test]
     fn preserves_wire_order_and_counts_utf8_bytes() {
         let mut info = AirPlayServiceInfo::new("Desk", 7100, &[2, 3, 4, 5, 6, 7], false);
-        info.airplay_txt = vec![("Z".into(), "机".into()), ("a".into(), "".into())];
+        info.airplay_txt = vec![("Z".into(), "机".into()), ("a".into(), String::new())];
         info.raop_txt = vec![("cn".into(), "0,1".into())];
         let (screen, audio) = info.txt_records().unwrap();
         assert_eq!(screen, "\x05Z=机\x02a=".as_bytes());
@@ -60,7 +60,7 @@ mod tests {
         assert!(encode(&[("x".into(), "a".repeat(253))]).is_ok());
         for invalid in [
             vec![],
-            vec![("".into(), "1".into())],
+            vec![(String::new(), "1".into())],
             vec![("x=y".into(), "z".into())],
             vec![("x".into(), "a".repeat(254))],
             vec![("x".into(), "1".into()), ("X".into(), "2".into())],

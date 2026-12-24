@@ -255,6 +255,10 @@ pub struct AudioArrival {
 /// Receives decoded PCM, timing and flush events. All metadata, volume,
 /// and artwork events go to [`AudioHandler`] instead.
 pub trait AudioSession: Send + Sync {
+    /// Original UDP wire codec, reported once before the first decoded block.
+    #[cfg(feature = "video")]
+    fn on_input_codec(&mut self, _codec: super::ScreenAudioCodec) {}
+
     /// Selected AAC format and cumulative counts for this session only.
     /// Missing packets and the silence inserted for them are not decoded units.
     #[cfg(feature = "video")]

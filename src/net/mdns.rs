@@ -151,11 +151,38 @@ impl AirPlayServiceInfo {
         requires_pin_pairing: bool,
         already_paired: bool,
     ) -> Self {
+        Self::new_airplay2_with_features(
+            name,
+            port,
+            hwaddr,
+            password,
+            pk_hex,
+            pi,
+            requires_pin_pairing,
+            already_paired,
+            super::features::receiver_features_for_pairing(requires_pin_pairing),
+            RAOP_AP2_CN.into(),
+        )
+    }
+
+    #[cfg(feature = "ap2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_airplay2_with_features(
+        name: &str,
+        port: u16,
+        hwaddr: &[u8],
+        password: bool,
+        pk_hex: &str,
+        pi: &str,
+        requires_pin_pairing: bool,
+        already_paired: bool,
+        features: u64,
+        cn: String,
+    ) -> Self {
         let hw_raop = util::hwaddr_raop(hwaddr);
         let hw_airplay = util::hwaddr_airplay(hwaddr);
         let raop_name = format!("{hw_raop}@{name}");
 
-        let features = super::features::receiver_features_for_pairing(requires_pin_pairing);
         let features_lo = features & 0xFFFFFFFF;
         let features_hi = (features >> 32) & 0xFFFFFFFF;
         let ft = format!("0x{features_lo:X},0x{features_hi:X}");
@@ -164,7 +191,7 @@ impl AirPlayServiceInfo {
 
         let raop_txt = vec![
             // AP1 compatibility fields (allows classic AirPlay fallback)
-            ("cn".into(), RAOP_AP2_CN.into()),
+            ("cn".into(), cn),
             ("da".into(), RAOP_DA.into()),
             ("et".into(), RAOP_AP2_ET.into()),
             (

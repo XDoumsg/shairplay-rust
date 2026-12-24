@@ -15,16 +15,23 @@ fn fields(items: &[(&str, u32)]) -> Dictionary {
 
 #[test]
 fn codec_and_rate_come_from_format_or_ct() {
-    for (bit, ct, aac, rate, frames) in [
-        (18, 2, None, 44100, 352),
-        (20, 2, None, 48000, 352),
-        (22, 4, Some(AacLc), 44100, 1024),
-        (23, 4, Some(AacLc), 48000, 1024),
-        (24, 8, Some(AacEld), 44100, 480),
-        (25, 8, Some(AacEld), 48000, 480),
+    use ScreenAudioCodec::{Aac, Alac, Pcm};
+    for (bit, ct, codec, rate, frames) in [
+        (11, 1, Pcm, 44100, 4096),
+        (15, 1, Pcm, 48000, 4096),
+        (18, 2, Alac, 44100, 352),
+        (20, 2, Alac, 48000, 352),
+        (22, 4, Aac(AacLc), 44100, 1024),
+        (23, 4, Aac(AacLc), 48000, 1024),
+        (24, 8, Aac(AacEld), 44100, 480),
+        (25, 8, Aac(AacEld), 48000, 480),
     ] {
         let mut stream = fields(&[("audioFormat", 1 << bit)]);
-        let expected = Selection { aac, rate, frames };
+        let expected = Selection {
+            codec,
+            rate,
+            frames,
+        };
         assert_eq!(select(&stream).unwrap(), expected);
         stream.insert("ct".into(), Value::from(ct));
         stream.insert("sr".into(), Value::Real(f64::from(rate)));
@@ -32,10 +39,11 @@ fn codec_and_rate_come_from_format_or_ct() {
         stream.remove("audioFormat");
         assert_eq!(select(&stream).unwrap(), expected);
         let buffer = RaopBuffer::for_rtp(expected.input(), None, &Host).unwrap();
+        assert_eq!(buffer.input_codec(), codec);
         assert_eq!(buffer.format().sample_rate, rate);
         assert_eq!(buffer.format().num_channels, 2);
     }
-    assert_eq!(select(&fields(&[("spf", 480)])).unwrap().aac, None);
+    assert_eq!(select(&fields(&[("spf", 480)])).unwrap().codec, Alac);
 }
 
 #[test]
@@ -181,4 +189,25 @@ fn bad_units_do_not_replay_old_output_or_stall_ready_frames() {
     let mut report = Report::default();
     buf.report_mirror(&mut report);
     assert_eq!(report.0, Some((AacEld, 44100, 2, 1)));
+}
+
+#[test]
+fn mirror_pcm_is_s16le_stereo_and_classic_l16_remains_network_order() {
+    let selection = select(&fields(&[("ct", 1), ("spf", 1), ("audioFormat", 1 << 15)])).unwrap();
+    let mut pcm = RaopBuffer::for_rtp(selection.input(), None, &Host).unwrap();
+    assert_eq!(pcm.queue(&packet(1, &[0, 64, 0, 128]), true), 1);
+    assert_eq!(pcm.dequeue(false).unwrap(), &[0.5, -1.0]);
+    assert_eq!(pcm.queue(&packet(2, &[1, 2]), true), -1);
+    assert_eq!(pcm.queue(&packet(2, &[0; 8]), true), -1);
+    let mut classic = RaopBuffer::for_rtp(
+        super::super::rtp::RtpInput::Sdp {
+            rtpmap: "96 L16/48000/2".into(),
+            fmtp: None,
+        },
+        None,
+        &Host,
+    )
+    .unwrap();
+    assert_eq!(classic.queue(&packet(1, &[64, 0, 128, 0]), true), 1);
+    assert_eq!(classic.dequeue(false).unwrap(), &[0.5, -1.0]);
 }

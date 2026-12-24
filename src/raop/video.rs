@@ -42,6 +42,14 @@ pub trait VideoHandler: Send + Sync + 'static {
 ///
 /// Created by [`VideoHandler::video_init`]. Dropped when the stream ends.
 pub trait VideoSession: Send + Sync {
+    /// A negotiated video socket is still waiting for its control peer.
+    /// True means that a different source address was rejected. This
+    /// notification never authorizes a new peer or closes a healthy track.
+    fn on_video_waiting(&mut self, _different_source: bool) {}
+
+    /// A matching video socket arrived after a wait notification.
+    fn on_video_ready(&mut self) {}
+
     /// Opt into a private I/O thread for this video connection. The default
     /// preserves the host runtime. A dedicated session must not rely on task
     /// locals or services owned by the host executor inside its callbacks.

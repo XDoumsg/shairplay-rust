@@ -2,6 +2,10 @@
 
 #[cfg(feature = "video")]
 mod managed;
+#[cfg(all(test, feature = "video"))]
+mod multicodec_tests;
+#[cfg(all(test, feature = "video"))]
+mod stream_setup_tests;
 
 use super::config::Ap1Advertisement;
 use super::connection::RaopShared;
@@ -96,6 +100,10 @@ pub struct RaopServerBuilder {
     display_fps: Option<u8>,
     #[cfg(feature = "video")]
     display_refresh_hz: Option<u8>,
+    #[cfg(feature = "video")]
+    screen_multicodec: bool,
+    #[cfg(feature = "video")]
+    screen_audio: Option<super::ScreenAudioCodec>,
     #[cfg(feature = "hls")]
     hls_handler: Option<Arc<dyn crate::raop::hls::HlsHandler>>,
 }
@@ -140,6 +148,10 @@ impl RaopServerBuilder {
             display_fps: None,
             #[cfg(feature = "video")]
             display_refresh_hz: None,
+            #[cfg(feature = "video")]
+            screen_multicodec: false,
+            #[cfg(feature = "video")]
+            screen_audio: None,
             #[cfg(feature = "hls")]
             hls_handler: None,
         }
@@ -328,6 +340,14 @@ impl RaopServerBuilder {
         self
     }
 
+    /// Advertise just this codec in RAOP cn and the screen playback masks.
+    /// Decoding continues to follow the sender's actual SETUP fields.
+    #[cfg(feature = "video")]
+    pub fn screen_audio(mut self, codec: super::ScreenAudioCodec) -> Self {
+        self.screen_audio = Some(codec);
+        self
+    }
+
     /// Override the virtual display refresh interval independently of maxFPS.
     /// When omitted, configured displays follow the requested frame rate.
     #[cfg(feature = "video")]
@@ -365,8 +385,20 @@ impl RaopServerBuilder {
         self
     }
 
+    /// Let a sender choose HEVC in addition to AVC for screen mirroring.
+    /// Disabled by default. Requires a video handler that accepts both formats.
+    #[cfg(feature = "video")]
+    pub fn screen_multicodec(mut self, enabled: bool) -> Self {
+        self.screen_multicodec = enabled;
+        self
+    }
+
     /// Build the server with the given audio handler.
     pub fn build(self, handler: Arc<dyn AudioHandler>) -> Result<RaopServer, ShairplayError> {
+        #[cfg(feature = "video")]
+        if self.screen_audio.is_some() && self.video_handler.is_none() {
+            return Err(ServerError::InvalidConfiguration("invalid screen audio offer").into());
+        }
         #[cfg(feature = "video")]
         if !matches!(self.display_fps, None | Some(30 | 60 | 90 | 120)) {
             return Err(ServerError::InvalidConfiguration("unsupported display frame rate").into());
@@ -451,7 +483,21 @@ impl RaopServerBuilder {
             seed
         });
 
+        #[cfg(feature = "ap2")]
+        let features = crate::net::features::receiver_features_for_pairing(self.pin.is_some());
+        #[cfg(feature = "video")]
+        let features = if self.screen_multicodec && self.video_handler.is_some() {
+            features
+                | crate::net::features::features_from(&[
+                    crate::net::features::AirPlayFeature::SupportsScreenMultiCodec,
+                ])
+        } else {
+            features
+        };
+
         let shared = Arc::new(RaopShared {
+            #[cfg(feature = "ap2")]
+            features,
             access: self.policy,
             rsakey,
             pairing,
@@ -475,6 +521,8 @@ impl RaopServerBuilder {
             display_size: self.display_size,
             #[cfg(feature = "video")]
             display_refresh_hz: self.display_refresh_hz,
+            #[cfg(feature = "video")]
+            screen_audio: self.screen_audio,
             #[cfg(feature = "video")]
             display_fps: self
                 .display_fps
@@ -644,7 +692,13 @@ impl RaopServer {
                     crate::crypto::pairing_homekit::identity_keypair(&self.shared.identity_seed);
                 let pk_hex: String = vk.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
                 let pi = self.shared.pairing_id.clone();
-                return AirPlayServiceInfo::new_airplay2(
+                let cn = crate::net::mdns::RAOP_AP2_CN.to_owned();
+                #[cfg(feature = "video")]
+                let cn = self
+                    .shared
+                    .screen_audio
+                    .map_or(cn, |codec| codec.index().to_string());
+                return AirPlayServiceInfo::new_airplay2_with_features(
                     &self.name,
                     self.httpd.port(),
                     &self.hwaddr,
@@ -653,6 +707,8 @@ impl RaopServer {
                     &pi,
                     self.shared.pin.is_some(),
                     self.shared.pairing_store.has_any_pairing(),
+                    self.shared.features,
+                    cn,
                 );
             }
         }

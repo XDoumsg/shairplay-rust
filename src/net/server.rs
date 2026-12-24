@@ -16,6 +16,8 @@ const MAX_ENCRYPTED_BUFFER_LEN: usize = 1024 * 1024;
 
 #[cfg(test)]
 mod ingestion_tests;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+mod keepalive;
 mod listeners;
 
 /// Ingestion constraints selected by the connection after request headers arrive.
@@ -608,10 +610,13 @@ fn spawn_accept_loop(
                     let cb = callbacks.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        let handler = match cb.conn_init(local, remote) {
-                            Some(h) => h,
-                            None => return,
+                        let Some(mut handler) = cb.conn_init(local, remote) else {
+                            return;
                         };
+                        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+                        if handler.access().is_some() {
+                            keepalive::enable(&stream);
+                        }
                         process_connection(stream, handler, remote, config).await;
                     });
                 }

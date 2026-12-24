@@ -25,7 +25,7 @@ impl Drop for Unit {
 }
 
 pub(crate) struct Track {
-    codec: MirrorCodec,
+    pub(in crate::raop) codec: MirrorCodec,
     pub(crate) rate: u32,
     decoder: Box<dyn MirrorDecoder>,
     decoded: u64,

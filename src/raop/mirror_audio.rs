@@ -35,9 +35,59 @@ pub trait MirrorDecoder: Send {
     fn reset(&mut self);
 }
 
+/// Wire format of a screen audio track, before conversion to PCM.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum ScreenAudioCodec {
+    /// Apple Lossless, 16-bit stereo.
+    Alac,
+    /// Signed little-endian 16-bit stereo samples.
+    Pcm,
+    /// AAC with a host-supplied decoder.
+    Aac(MirrorCodec),
+}
+
+impl ScreenAudioCodec {
+    // RAOP cn is an index. SETUP ct uses the corresponding single bit.
+    pub(crate) fn index(self) -> u8 {
+        match self {
+            Self::Pcm => 0,
+            Self::Alac => 1,
+            Self::Aac(MirrorCodec::AacLc) => 2,
+            Self::Aac(MirrorCodec::AacEld) => 3,
+        }
+    }
+
+    // The same two stereo rates are accepted in SETUP and advertised in /info.
+    fn formats(self) -> [u32; 2] {
+        match self {
+            Self::Pcm => [1 << 11, 1 << 15],
+            Self::Alac => [1 << 18, 1 << 20],
+            Self::Aac(MirrorCodec::AacLc) => [1 << 22, 1 << 23],
+            Self::Aac(MirrorCodec::AacEld) => [1 << 24, 1 << 25],
+        }
+    }
+}
+
+pub(super) fn describe(codec: ScreenAudioCodec) -> Value {
+    // Only the selected codec, with both supported stereo sample rates.
+    let [cd, studio] = codec.formats();
+    let mask = cd | studio;
+    Value::Array(
+        [100u32, 101]
+            .map(|kind| {
+                let mut entry = Dictionary::new();
+                entry.insert("type".into(), kind.into());
+                entry.insert("audioInputFormats".into(), 0u32.into());
+                entry.insert("audioOutputFormats".into(), mask.into());
+                Value::Dictionary(entry)
+            })
+            .into(),
+    )
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Selection {
-    pub(super) aac: Option<MirrorCodec>,
+    pub(super) codec: ScreenAudioCodec,
     pub(super) rate: u32,
     pub(super) frames: u32,
 }
@@ -46,9 +96,13 @@ impl Selection {
     pub(super) fn input(&self) -> super::rtp::RtpInput {
         use super::rtp::RtpInput;
         let rate = self.rate;
-        match self.aac {
-            Some(codec) => RtpInput::Aac { codec, rate },
-            None => RtpInput::Sdp {
+        match self.codec {
+            ScreenAudioCodec::Aac(codec) => RtpInput::Aac { codec, rate },
+            ScreenAudioCodec::Pcm => RtpInput::ScreenPcm {
+                rate,
+                frames: self.frames,
+            },
+            ScreenAudioCodec::Alac => RtpInput::Sdp {
                 rtpmap: "96 AppleLossless".into(),
                 fmtp: Some(format!("96 {} 0 16 40 10 14 2 255 0 0 {rate}", self.frames)),
             },
@@ -72,26 +126,24 @@ fn number(fields: &Dictionary, name: &str) -> Result<Option<u32>, ()> {
 }
 
 pub(super) fn select(fields: &Dictionary) -> Option<Selection> {
-    let kind = number(fields, "ct").ok()?;
-    let (format, sample_rate) = match number(fields, "audioFormat").ok()? {
-        None | Some(0) => (None, None),
-        Some(0x40000) => (Some(2), Some(44_100)),
-        Some(0x100000) => (Some(2), Some(48_000)),
-        Some(0x400000) => (Some(4), Some(44_100)),
-        Some(0x800000) => (Some(4), Some(48_000)),
-        Some(0x1000000) => (Some(8), Some(44_100)),
-        Some(0x2000000) => (Some(8), Some(48_000)),
-        _ => return None,
-    };
-    if kind.zip(format).is_some_and(|(ct, fmt)| ct != fmt) {
-        return None;
-    }
-    let aac = match kind.or(format) {
-        Some(8) => Some(MirrorCodec::AacEld),
-        Some(4) => Some(MirrorCodec::AacLc),
-        Some(2) | None => None,
-        _ => return None,
-    };
+    use ScreenAudioCodec::{Aac, Alac, Pcm};
+    const CODECS: [ScreenAudioCodec; 4] =
+        [Alac, Pcm, Aac(MirrorCodec::AacLc), Aac(MirrorCodec::AacEld)];
+    let ct = number(fields, "ct").ok()?;
+    let format = number(fields, "audioFormat").ok()?.filter(|&bit| bit != 0);
+    // Old senders that omit both fields retain the ALAC default. A listener
+    // preference must never override the format actually selected by a sender.
+    let codec = CODECS.into_iter().find(|codec| {
+        ct.is_none_or(|ct| ct == 1 << codec.index())
+            && format.is_none_or(|bit| codec.formats().contains(&bit))
+    })?;
+    let sample_rate = format.map(|bit| {
+        if bit == codec.formats()[0] {
+            44_100
+        } else {
+            48_000
+        }
+    });
     let sr = number(fields, "sr").ok()?;
     let other = number(fields, "sampleRate").ok()?;
     let rate = sr.or(other).or(sample_rate).unwrap_or(44_100);
@@ -103,11 +155,19 @@ pub(super) fn select(fields: &Dictionary) -> Option<Selection> {
     {
         return None;
     }
-    let frames = number(fields, "spf")
-        .ok()?
-        .unwrap_or_else(|| aac.map_or(352, MirrorCodec::frames));
-    if !(1..=4096).contains(&frames) || aac.is_some_and(|codec| frames != codec.frames()) {
+    let declared = number(fields, "spf").ok()?;
+    let frames = match codec {
+        Aac(profile) if declared.is_some_and(|n| n != profile.frames()) => return None,
+        Aac(profile) => profile.frames(),
+        Alac => declared.unwrap_or(352),
+        Pcm => declared.unwrap_or(4096),
+    };
+    if !(1..=4096).contains(&frames) {
         return None;
     }
-    Some(Selection { aac, rate, frames })
+    Some(Selection {
+        codec,
+        rate,
+        frames,
+    })
 }

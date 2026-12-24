@@ -35,13 +35,22 @@ impl PeerListener {
     /// Consume the listener so the port closes as soon as the peer arrives.
     pub(crate) async fn accept(self) -> std::io::Result<(TcpStream, SocketAddr)> {
         loop {
+            if let Some(peer) = self.accept_one().await? {
+                return Ok(peer);
+            }
+        }
+    }
+
+    /// Report mismatches without exposing the other address or its socket.
+    pub(in crate::raop) async fn accept_one(
+        &self,
+    ) -> std::io::Result<Option<(TcpStream, SocketAddr)>> {
+        loop {
             let (stream, addr) = match self.listener.accept().await {
                 Err(error) if error.kind() == std::io::ErrorKind::ConnectionAborted => continue,
                 result => result?,
             };
-            if same_host(self.peer, addr) {
-                return Ok((stream, addr));
-            }
+            return Ok(same_host(self.peer, addr).then_some((stream, addr)));
         }
     }
 }

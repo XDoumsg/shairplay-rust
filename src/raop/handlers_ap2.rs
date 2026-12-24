@@ -2,6 +2,7 @@
 
 #[cfg(feature = "video")]
 mod display;
+mod streams;
 
 use crate::codec::alac::AlacFormat;
 use crate::crypto::pairing_homekit::{self, PairVerifyServer, SrpServer};
@@ -220,10 +221,7 @@ pub(crate) fn handle_info(
     );
     dict.insert(
         "features".into(),
-        plist::Value::Integer(
-            (crate::net::features::receiver_features_for_pairing(conn.shared.pin.is_some()) as i64)
-                .into(),
-        ),
+        plist::Value::Integer((conn.shared.features as i64).into()),
     );
     dict.insert(
         "model".into(),
@@ -258,6 +256,9 @@ pub(crate) fn handle_info(
             conn.shared.display_refresh_hz,
         );
         dict.insert("displays".into(), plist::Value::Array(vec![value]));
+        if let Some(codec) = conn.shared.screen_audio {
+            dict.insert("audioFormats".into(), super::mirror_audio::describe(codec));
+        }
     }
 
     #[cfg(feature = "video")]
@@ -286,7 +287,11 @@ pub(crate) fn handle_pair_pin_start(
 /// Build the `updateInfo` `POST /command` message queued on a freshly-opened
 /// event channel (status flags, features, model, versions). Identical for the
 /// RC-only and normal event channels.
-fn build_update_info_message(requires_pin_pairing: bool, already_paired: bool) -> Option<Vec<u8>> {
+fn build_update_info_message(
+    requires_pin_pairing: bool,
+    already_paired: bool,
+    features: u64,
+) -> Option<Vec<u8>> {
     use crate::raop::config;
 
     let mut update_info = plist::Dictionary::new();
@@ -300,10 +305,7 @@ fn build_update_info_message(requires_pin_pairing: bool, already_paired: bool) -
     );
     value.insert(
         "features".into(),
-        plist::Value::Integer(
-            (crate::net::features::receiver_features_for_pairing(requires_pin_pairing) as i64)
-                .into(),
-        ),
+        plist::Value::Integer((features as i64).into()),
     );
     value.insert(
         "model".into(),
@@ -360,54 +362,24 @@ pub(crate) fn handle_setup(
         "SETUP plist"
     );
 
-    let resp_dict = if let Some(streams) = dict.get("streams").and_then(|v| v.as_array()) {
-        setup_streams(conn, streams)?
+    let resp_dict = if let Some(items) = dict.get("streams") {
+        let Some(reply) = items
+            .as_array()
+            .and_then(|items| streams::setup(conn, items))
+        else {
+            *response = super::rtsp::new_response(
+                400,
+                "Bad Request",
+                request.header("CSeq").unwrap_or("0"),
+            );
+            return None;
+        };
+        reply
     } else {
         setup_initial(conn, dict)?
     };
 
     response.set_plist_body(&resp_dict)
-}
-
-#[cfg(feature = "ap2")]
-/// Stream SETUP (`streams` present): dispatch by stream type, then add the shared control port.
-fn setup_streams(conn: &mut RaopConnection, streams: &[plist::Value]) -> Option<plist::Dictionary> {
-    // Stream SETUP — type 96 (realtime) or type 103 (buffered) or type 110 (video)
-    let stream0 = streams.first()?.as_dictionary()?;
-    let stream_type = stream0.get("type")?.as_unsigned_integer()?;
-    let stream_keys: Vec<_> = stream0.keys().collect();
-    tracing::info!(stream_type, ?stream_keys, "Stream SETUP");
-
-    let mut stream_resp = plist::Dictionary::new();
-    stream_resp.insert("type".into(), plist::Value::Integer(stream_type.into()));
-
-    match stream_type {
-        96 => setup_stream_realtime(conn, stream0, &mut stream_resp)?,
-        103 => setup_stream_buffered(conn, stream0, &mut stream_resp)?,
-        130 => setup_stream_rc(conn, stream0, &mut stream_resp)?,
-        #[cfg(feature = "video")]
-        110 => setup_stream_video(conn, stream0, &mut stream_resp)?,
-        _ => {
-            // Type 120 = Apple Music video (animated album art / music videos). Not implemented.
-            tracing::warn!(stream_type, "Unknown AP2 stream type");
-        }
-    }
-
-    // Control port (shared across streams)
-    let ctrl_sock = std::net::UdpSocket::bind(bind_addr_for(conn)).ok()?;
-    let ctrl_port = ctrl_sock.local_addr().ok()?.port();
-    drop(ctrl_sock);
-    stream_resp.insert(
-        "controlPort".into(),
-        plist::Value::Integer(ctrl_port.into()),
-    );
-
-    let mut resp_dict = plist::Dictionary::new();
-    resp_dict.insert(
-        "streams".into(),
-        plist::Value::Array(vec![plist::Value::Dictionary(stream_resp)]),
-    );
-    Some(resp_dict)
 }
 
 #[cfg(feature = "ap2")]
@@ -492,6 +464,7 @@ fn setup_initial(conn: &mut RaopConnection, dict: &plist::Dictionary) -> Option<
                     if let Some(msg) = build_update_info_message(
                         conn.shared.pin.is_some(),
                         conn.shared.pairing_store.has_any_pairing(),
+                        conn.shared.features,
                     ) {
                         let _ = tx.send(msg);
                         tracing::debug!("updateInfo queued for RC event channel");
@@ -545,6 +518,7 @@ fn setup_initial(conn: &mut RaopConnection, dict: &plist::Dictionary) -> Option<
             if let Some(msg) = build_update_info_message(
                 conn.shared.pin.is_some(),
                 conn.shared.pairing_store.has_any_pairing(),
+                conn.shared.features,
             ) {
                 let _ = tx.send(msg);
                 tracing::debug!("updateInfo queued for event channel");
@@ -690,7 +664,7 @@ fn setup_stream_realtime(
 
         stream_resp.insert("dataPort".into(), plist::Value::Integer(audio_port.into()));
     } else {
-        // Screen audio may be ALAC, AAC-ELD or AAC-LC.
+        // Screen audio may be ALAC, PCM, AAC-ELD or AAC-LC.
         #[cfg(feature = "video")]
         {
             let selection = super::mirror_audio::select(stream0)?;
@@ -698,13 +672,13 @@ fn setup_stream_realtime(
                 stream_type = 96,
                 sample_rate = selection.rate,
                 samples_per_frame = selection.frames,
-                aac = ?selection.aac,
+                codec = ?selection.codec,
                 "Screen audio"
             );
 
             let aes_key = conn.ekey.unwrap_or([0u8; 16]);
             let aes_iv = conn.eiv.unwrap_or([0u8; 16]);
-            conn.raop_rtp = RaopRtp::new(
+            let mut rtp = RaopRtp::new(
                 conn.shared.handler.clone(),
                 crate::raop::rtp::RtpConfig {
                     remote: conn.remote_socket.ip().to_string(),
@@ -717,9 +691,8 @@ fn setup_stream_realtime(
                     output_sample_rate: conn.shared.output_sample_rate,
                     remote_socket: conn.remote_socket,
                 },
-            );
+            )?;
             {
-                let rtp = conn.raop_rtp.as_mut()?;
                 let control_port = stream0
                     .get("controlPort")
                     .and_then(|v| v.as_unsigned_integer())
@@ -727,6 +700,7 @@ fn setup_stream_realtime(
                 let (cport, _tport, dport) = rtp.start(true, control_port, 0).ok()?;
                 stream_resp.insert("dataPort".into(), plist::Value::Integer(dport.into()));
                 stream_resp.insert("controlPort".into(), plist::Value::Integer(cport.into()));
+                conn.raop_rtp = Some(rtp);
             }
         }
         #[cfg(not(feature = "video"))]
@@ -806,43 +780,49 @@ fn setup_stream_buffered(
 
 #[cfg(feature = "ap2")]
 /// Stream type 130 — remote-control data channel (acknowledged on PTP, opened on RC).
-fn setup_stream_rc(
-    conn: &mut RaopConnection,
+fn prepare_stream_rc(
+    conn: &RaopConnection,
     stream0: &plist::Dictionary,
     stream_resp: &mut plist::Dictionary,
-) -> Option<()> {
+) -> Option<RcChannel> {
     tracing::info!("Remote Control stream setup (type 130)");
 
     // On PTP connections, type 130 is just acknowledged.
     // On RC connections, it sets up an encrypted data channel.
-    if let Some(_seed) = stream0.get("seed").and_then(|v| v.as_unsigned_integer()) {
-        let data_listener = bind_tcp(bind_addr_for(conn))?;
-        let data_port = data_listener.local_addr().ok()?.port();
-        tracing::debug!(data_port, "RC data channel opened");
-
-        let data_listener = PeerListener::new(data_listener, conn.remote_socket);
-        conn.media_tasks.data.spawn(async move {
-            if let Ok((_, addr)) = data_listener.accept().await {
-                tracing::info!(%addr, "RC data channel client connected");
-            }
-        });
-
-        stream_resp.insert("streamID".into(), plist::Value::Integer(1_i64.into()));
-        stream_resp.insert("dataPort".into(), plist::Value::Integer(data_port.into()));
-    } else {
-        stream_resp.insert("streamID".into(), plist::Value::Integer(1_i64.into()));
+    stream_resp.insert("streamID".into(), plist::Value::Integer(1_i64.into()));
+    if stream0
+        .get("seed")
+        .and_then(|v| v.as_unsigned_integer())
+        .is_none()
+    {
+        return Some(RcChannel::Acknowledged);
     }
-    Some(())
+    let data_listener = bind_tcp(bind_addr_for(conn))?;
+    let data_port = data_listener.local_addr().ok()?.port();
+    stream_resp.insert("dataPort".into(), plist::Value::Integer(data_port.into()));
+    Some(RcChannel::Waiting(PeerListener::new(
+        data_listener,
+        conn.remote_socket,
+    )))
+}
+
+/// The remote-control stream answers differently on PTP and RC connections.
+#[cfg(feature = "ap2")]
+pub(super) enum RcChannel {
+    /// Acknowledged without opening an encrypted data channel.
+    Acknowledged,
+    /// The encrypted data channel waits for the peer.
+    Waiting(PeerListener),
 }
 
 #[cfg(feature = "video")]
 /// Stream type 110 — screen-mirroring video. Derives the per-stream AES key/IV
-/// (see [`crate::crypto::video_key`]) and spawns the video receiver.
-fn setup_stream_video(
-    conn: &mut RaopConnection,
+/// (see [`crate::crypto::video_key`]) and prepares the video receiver.
+fn prepare_stream_video(
+    conn: &RaopConnection,
     stream0: &plist::Dictionary,
     stream_resp: &mut plist::Dictionary,
-) -> Option<()> {
+) -> Option<impl FnOnce(&mut RaopConnection) + use<>> {
     let stream_connection_id = stream0
         .get("streamConnectionID")
         .and_then(|v| v.as_signed_integer())
@@ -903,16 +883,16 @@ fn setup_stream_video(
     let video_port = listener.local_addr().ok()?.port();
     tracing::info!(video_port, "Video stream TCP port opened");
 
-    if let Some(vh) = &conn.shared.video_handler {
-        let listener = PeerListener::new(listener, conn.remote_socket);
-        let session = vh.video_init();
+    let listener = PeerListener::new(listener, conn.remote_socket);
+    let handler = conn.shared.video_handler.clone()?;
+    stream_resp.insert("dataPort".into(), plist::Value::Integer(video_port.into()));
+    // Do not retire an existing track until the companion audio setup succeeds.
+    Some(move |conn: &mut RaopConnection| {
+        let session = handler.video_init();
         conn.media_tasks
             .video
             .spawn(crate::raop::video_stream::run(listener, cipher, session));
-    }
-
-    stream_resp.insert("dataPort".into(), plist::Value::Integer(video_port.into()));
-    Some(())
+    })
 }
 
 #[cfg(feature = "ap2")]

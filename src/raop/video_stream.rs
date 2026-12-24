@@ -67,9 +67,9 @@ async fn read_with_timeout(stream: &mut TcpStream, buffer: &mut [u8], part: &str
 pub(crate) async fn run(
     listener: super::rtp::peer::PeerListener,
     cipher: VideoCipher,
-    session: Box<dyn VideoSession>,
+    mut session: Box<dyn VideoSession>,
 ) {
-    let (stream, addr) = match listener.accept().await {
+    let (stream, addr) = match wait_for_video(listener, session.as_mut()).await {
         Ok(s) => s,
         Err(e) => {
             warn!("Video stream accept failed: {e}");
@@ -78,6 +78,40 @@ pub(crate) async fn run(
     };
     info!(%addr, "Video stream client connected");
     process(stream, cipher, session).await;
+}
+
+// A tablet may change interfaces between control SETUP and the video TCP
+// connection. Never authorize a second IP just because it is on the same LAN.
+async fn wait_for_video(
+    listener: super::rtp::peer::PeerListener,
+    session: &mut dyn VideoSession,
+) -> std::io::Result<(TcpStream, std::net::SocketAddr)> {
+    let mut warned = false;
+    let mut mismatch = false;
+    let delay = tokio::time::sleep(Duration::from_secs(4));
+    tokio::pin!(delay);
+    loop {
+        tokio::select! {
+            result = listener.accept_one() => match result? {
+                Some(peer) => {
+                    if warned {
+                        session.on_video_ready();
+                    }
+                    return Ok(peer);
+                }
+                None => {
+                    if warned && !mismatch {
+                        session.on_video_waiting(true);
+                    }
+                    mismatch = true;
+                }
+            },
+            () = &mut delay, if !warned => {
+                session.on_video_waiting(mismatch);
+                warned = true;
+            }
+        }
+    }
 }
 
 pub(super) async fn process(
@@ -183,3 +217,7 @@ mod tests {
         assert_eq!(classify_packet(42, b""), PacketKind::Other(42));
     }
 }
+
+#[cfg(test)]
+#[path = "video_stream/wait_tests.rs"]
+mod wait_tests;

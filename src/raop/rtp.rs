@@ -79,12 +79,14 @@ struct RtpState {
     flush: i32,
 }
 
-/// SDP for classic audio, or an explicitly negotiated screen AAC format.
+/// SDP for classic audio and ALAC, or negotiated screen PCM/AAC.
 pub(crate) enum RtpInput {
     Sdp {
         rtpmap: String,
         fmtp: Option<String>,
     },
+    #[cfg(feature = "video")]
+    ScreenPcm { rate: u32, frames: u32 },
     #[cfg(feature = "video")]
     Aac {
         codec: super::MirrorCodec,
@@ -257,6 +259,7 @@ impl RaopRtp {
             });
             #[cfg(feature = "video")]
             if let Ok(buffer) = self.buffer.try_lock() {
+                session.on_input_codec(buffer.input_codec());
                 buffer.report_mirror(session.as_mut());
             }
 
@@ -340,6 +343,8 @@ impl RaopRtp {
                         _ => {}
                     }
                     let mut buf = buffer.lock().await;
+                    // The mirror report below reads the same buffer state.
+                    #[allow(clippy::needless_continue)]
                     if !playout.drain(event, &mut buf, arrival, |samples, timing| {
                         #[cfg(feature = "resample")]
                         if let Some(rs) = &mut resampler {

@@ -20,7 +20,11 @@ pub(super) fn allowed(profile: Profile, addrs: &[IpAddr], has_pin: bool) -> bool
     match profile {
         Profile::TransientMirror => transient_targets(addrs),
         Profile::Protected => {
+            // A PIN-protected desktop receiver may have Ethernet and Wi-Fi
+            // active together. Every additional binding must be explicit,
+            // distinct and private, with the same PIN policy for all of them.
             matches!(addrs, [addr] if !addr.is_unspecified() && (addr.is_loopback() || has_pin))
+                || (has_pin && addrs.len() > 1 && transient_targets(addrs))
         }
     }
 }
@@ -61,9 +65,18 @@ mod tests {
     }
 
     #[test]
-    fn protected_receiver_stays_on_one_address_and_requires_a_lan_pin() {
+    fn protected_receiver_requires_pin_on_every_lan_and_never_mixes_in_loopback() {
         assert!(!allowed(Profile::Protected, &[], true));
-        assert!(!allowed(Profile::Protected, &LAN, true));
+        assert!(allowed(Profile::Protected, &LAN, true));
+        assert!(!allowed(Profile::Protected, &LAN, false));
+        for bad in [
+            LAN[0],
+            "127.0.0.1".parse().unwrap(),
+            "0.0.0.0".parse().unwrap(),
+            "192.0.2.1".parse().unwrap(),
+        ] {
+            assert!(!allowed(Profile::Protected, &[LAN[0], bad], true));
+        }
         assert!(!allowed(Profile::Protected, &LAN[..1], false));
         assert!(allowed(Profile::Protected, &LAN[..1], true));
         assert!(allowed(
